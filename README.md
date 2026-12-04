@@ -96,11 +96,12 @@ The `pearl-miner.service` unit runs the active local miner behind the local
 client tunnel. The miner binary and arguments come from `miner.env`.
 
 ```bash
-./lpminer \
-  --algo pearl \
-  --pool stratum+tcp://127.0.0.1:3333 \
-  --wallet prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma \
-  --worker rtx3090
+./SRBMiner-MULTI \
+  --disable-cpu \
+  --algorithm pearlhash \
+  --pool tcp://127.0.0.1:3333 \
+  --wallet prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma.rtx3090 \
+  --password x
 ```
 
 Configuration:
@@ -119,18 +120,17 @@ stores each command argument separately so spaces and punctuation are preserved.
 Default expected binary:
 
 ```bash
-~/programs/pearl_miners/lpminer/lpminer
+~/programs/pearl_miners/srbminer/SRBMiner-MULTI
 ```
 
 Installation and update commands are documented in [CLI.md](CLI.md).
 
-The installer supports `lpminer`, `alpha-miner`, WildRig Multi, Pearl Fortune,
-PeakMiner, SRBMiner-Multi, Krig Miner, and OneZeroMiner. On a fresh
+The installer supports `alpha-miner`, WildRig Multi, Pearl Fortune, PeakMiner,
+SRBMiner-Multi, Krig Miner, and OneZeroMiner. On a fresh
 installation it derives an absolute directory from the project location and
 installs local binaries under `<project-directory>/miners/` by default:
 
 ```text
-<project-directory>/miners/lpminer/lpminer
 <project-directory>/miners/alpha_miner/alpha-miner
 <project-directory>/miners/wildrig/wildrig-multi
 <project-directory>/miners/pearlfortune/miner-cuda13
@@ -143,8 +143,9 @@ installs local binaries under `<project-directory>/miners/` by default:
 Without `--update`, an existing executable is left unchanged. With `--update`,
 GitHub miners query the latest stable Release, select exactly one configured
 Linux asset, verify its published SHA-256 digest when available, and update only
-when the release tag or asset changed. `lpminer` and `alpha-miner` remain pinned
-to their fixed URLs even when `--update` is supplied.
+when the release tag or asset changed. `alpha-miner` remains pinned to its fixed
+URL even when `--update` is supplied. `lpminer` is now manually managed: the
+installer keeps an existing executable but never downloads it.
 
 Set an absolute `PEARL_MINERS_DIR` only when you intentionally want a different
 location; it remains supported for existing deployments and custom layouts.

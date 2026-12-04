@@ -247,7 +247,7 @@ main() {
   if [[ "${NO_SYSTEMD}" == "1" ]]; then
     "${INSTALL_DIR}/scripts/install_gost.sh" --no-systemd --role "${role}"
     echo "Installed without systemd. Configure/install miners, then run:"
-    echo "  ${INSTALL_DIR}/scripts/run_pearl_miners_direct.sh --pool luckypool --miner lpminer"
+    echo "  ${INSTALL_DIR}/scripts/run_pearl_miners_direct.sh --pool luckypool --miner srbminer"
     return
   fi
   "${INSTALL_DIR}/scripts/install_gost.sh" --role "${role}"

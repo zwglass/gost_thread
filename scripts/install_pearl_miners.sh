@@ -548,7 +548,13 @@ install_one_miner() {
   workdir="$(miner_value "${prefix}" WORKDIR)"
   binary_name="$(miner_value "${prefix}" BINARY_NAME)"
 
-  for required in source install_type miner_bin workdir binary_name; do
+  # lpminer's former fixed URL now serves an HTML fallback page. Keep existing
+  # installations usable, but do not trust older deployed configs to download it.
+  if [[ "${miner_name}" == "lpminer" ]]; then
+    source=manual
+  fi
+
+  for required in source miner_bin workdir binary_name; do
     if [[ -z "${!required}" ]]; then
       echo "Missing ${prefix}_$(printf '%s' "${required}" | tr '[:lower:]' '[:upper:]') in ${MINERS_CONFIG}."
       return 1
@@ -557,7 +563,18 @@ install_one_miner() {
   validate_install_paths "${miner_name}" "${workdir}" "${miner_bin}" || return 1
 
   case "${source}" in
+    manual)
+      if [[ -x "${miner_bin}" ]]; then
+        echo "${miner_name} is manually managed; keeping the installed version: ${miner_bin}"
+      else
+        echo "${miner_name} is manually managed; automatic installation is disabled."
+      fi
+      ;;
     fixed)
+      if [[ -z "${install_type}" ]]; then
+        echo "Missing ${prefix}_INSTALL_TYPE in ${MINERS_CONFIG}."
+        return 1
+      fi
       if [[ -x "${miner_bin}" ]]; then
         if [[ "${UPDATE_GITHUB}" == "1" ]]; then
           echo "${miner_name} uses a fixed URL; keeping the installed version: ${miner_bin}"
@@ -575,6 +592,10 @@ install_one_miner() {
       install_payload "${miner_name}" "${download_url}" "${install_type}" "${miner_bin}" "${workdir}" "${binary_name}" fixed fixed "$(basename "${download_url}")" ""
       ;;
     github)
+      if [[ -z "${install_type}" ]]; then
+        echo "Missing ${prefix}_INSTALL_TYPE in ${MINERS_CONFIG}."
+        return 1
+      fi
       if [[ -x "${miner_bin}" && "${UPDATE_GITHUB}" != "1" ]]; then
         echo "${miner_name} already installed: ${miner_bin}"
         return
@@ -688,11 +709,11 @@ main() {
   echo "Miner installation completed."
   echo "Installed configuration: ${MINERS_CONFIG}, ${PROFILES_CONFIG}, ${MINER_RUNTIME_CONFIG}"
   if [[ "${NO_SYSTEMD}" == "1" ]]; then
-    echo "Run directly: ./scripts/run_pearl_miners_direct.sh --pool luckypool --miner lpminer"
+    echo "Run directly: ./scripts/run_pearl_miners_direct.sh --pool luckypool --miner srbminer"
     return
   fi
   echo "Select a pool/miner explicitly:"
-  echo "  sudo ./scripts/start_pearl_miners.sh --pool luckypool --miner lpminer"
+  echo "  sudo ./scripts/start_pearl_miners.sh --pool luckypool --miner srbminer"
   echo "  sudo ./scripts/start_pearl_miners.sh --pool kryptex --miner onezerominer"
 }
 

@@ -82,6 +82,7 @@ test_switch_profile_and_runner() {
 
   for selection in \
     "luckypool lpminer" \
+    "luckypool srbminer" \
     "alphapool alpha-miner" \
     "pearlhash wildrig" \
     "pearlfortune pearlfortune" \
@@ -257,7 +258,9 @@ test_profile_cli() {
 
   output="$(GOST_THREAD_CONFIG_DIR="${config_dir}" "${ROOT_DIR}/gost-thread" profiles show luckypool)"
   [[ "${output}" == *"pearl-eu1.luckypool.io:3360"* ]] || fail "profile show omitted target"
+  [[ "${output}" == *"Default miner: srbminer"* ]] || fail "profile show omitted default miner"
   [[ "${output}" == *"Arguments [lpminer]"* ]] || fail "profile show omitted miner args"
+  [[ "${output}" == *"Arguments [srbminer]"* ]] || fail "profile show omitted SRBMiner args"
 
   output="$(GOST_THREAD_CONFIG_DIR="${config_dir}" "${ROOT_DIR}/gost-thread" profiles show peryn)"
   [[ "${output}" == *"pool.peryn.ai:3333"* ]] || fail "Peryn profile show omitted target"
@@ -491,6 +494,23 @@ test_github_install_and_update() {
   [[ -f "${config_dir}/profiles.env" ]] || fail "profiles.env was not installed"
   output="$("${miners_dir}/pearlfortune/miner-cuda13")"
   assert_equals "version-one" "${output}" "initial GitHub install"
+
+  # Existing deployments retain their old miners.env, so the installer itself
+  # must ignore the retired fixed URL even if that configuration is still present.
+  printf '%s\n' \
+    'LPMINER_SOURCE=fixed' \
+    'LPMINER_DOWNLOAD_URL=file:///does-not-exist/lpminer.tar.gz' \
+    'LPMINER_INSTALL_TYPE=archive-dir' >>"${config_dir}/miners.env"
+  output="$(PEARL_MINERS_DIR="${miners_dir}" \
+    GOST_THREAD_CONFIG_DIR="${config_dir}" \
+    GOST_THREAD_SYSTEMD_DIR="${systemd_dir}" \
+    GOST_THREAD_LIBEXEC_DIR="${libexec_dir}" \
+    GOST_THREAD_SYSTEMCTL="${fake_systemctl}" \
+    GOST_THREAD_GITHUB_API_BASE="file://${TEST_ROOT}/api" \
+    "${ROOT_DIR}/scripts/install_pearl_miners.sh" --no-systemd --update lpminer)"
+  [[ "${output}" == *"automatic installation is disabled"* ]] || \
+    fail "manual lpminer install was not skipped"
+  [[ ! -e "${miners_dir}/lpminer/lpminer" ]] || fail "lpminer was downloaded"
 
   asset_name="krig-miner-1.4.0-linux-x64.tar.gz"
   asset_file="${asset_dir}/${asset_name}"

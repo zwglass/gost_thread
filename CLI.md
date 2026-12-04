@@ -142,7 +142,7 @@ PEARLFORTUNE_PEARLFORTUNE_ARGS=(
 ```bash
 ./scripts/run_pearl_miners_direct.sh \
   --pool luckypool \
-  --miner lpminer
+  --miner srbminer
 ```
 
 使用独立配置：
@@ -151,7 +151,7 @@ PEARLFORTUNE_PEARLFORTUNE_ARGS=(
 GOST_THREAD_CONFIG_DIR="$PWD/direct-config" \
   ./scripts/run_pearl_miners_direct.sh \
   --pool luckypool \
-  --miner lpminer
+  --miner srbminer
 ```
 
 需要 Bash 4.3+ 和 `timeout`。按 `Ctrl-C` 停止本次进程，不自动重启，也不支持
@@ -279,7 +279,7 @@ sudo env GOST_THREAD_CONFIG_DIR=/etc/gost-thread \
 也可以直接调用切换脚本：
 
 ```bash
-sudo ./scripts/switch_profile.sh --pool luckypool --miner lpminer
+sudo ./scripts/switch_profile.sh --pool luckypool --miner srbminer
 sudo ./scripts/switch_profile.sh \
   --pool alphapool \
   --miner alpha-miner \
@@ -312,7 +312,7 @@ sudo ./scripts/switch_profile.sh \
 启动时切换 profile：
 
 ```bash
-./scripts/start_client.sh --pool luckypool --miner lpminer
+./scripts/start_client.sh --pool luckypool --miner srbminer
 ./scripts/start_pearl_miners.sh --pool kryptex --miner srbminer
 ./scripts/start_pearl_miners.sh --pool peryn --miner onezerominer
 ```
