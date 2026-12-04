@@ -3,9 +3,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR="${GOST_THREAD_CONFIG_DIR:-/etc/gost-thread}"
-SYSTEMD_DIR="/etc/systemd/system"
+SYSTEMD_DIR="${GOST_THREAD_SYSTEMD_DIR:-/etc/systemd/system}"
 ROLE="both"
 NO_SYSTEMD=0
+
+usage() {
+  echo "Usage: $0 [--no-systemd] [--role server|client|both]"
+}
 
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
@@ -17,26 +21,49 @@ require_root() {
 read_env_value() {
   local file="$1"
   local key="$2"
+  local value
 
-  sed -n "s/^${key}=//p" "${file}" | tail -n 1
+  value="$(sed -n "s/^${key}=//p" "${file}" | tail -n 1)"
+  # EnvironmentFile accepts quoted values, but the installer compares and
+  # executes this path itself. Normalize the shell quoting before testing it.
+  value="${value//\\/}"
+  value="${value//\'/}"
+  value="${value//\"/}"
+  printf "%s" "${value}"
+}
+
+effective_config_file() {
+  local name="$1"
+
+  if [[ -f "${CONFIG_DIR}/${name}" ]]; then
+    printf "%s" "${CONFIG_DIR}/${name}"
+  else
+    printf "%s" "${ROOT_DIR}/configs/${name}"
+  fi
 }
 
 check_gost_installed() {
+  local server_file
+  local client_file
   local server_gost_bin
   local client_gost_bin
 
-  server_gost_bin="$(read_env_value "${ROOT_DIR}/configs/server.env" "GOST_BIN")"
-  client_gost_bin="$(read_env_value "${ROOT_DIR}/configs/client.env" "GOST_BIN")"
+  server_file="$(effective_config_file "server.env")"
+  client_file="$(effective_config_file "client.env")"
+  server_gost_bin="$(read_env_value "${server_file}" "GOST_BIN")"
+  client_gost_bin="$(read_env_value "${client_file}" "GOST_BIN")"
 
   if [[ -z "${server_gost_bin}" || -z "${client_gost_bin}" ]]; then
-    echo "GOST_BIN is required in configs/server.env and configs/client.env."
+    echo "GOST_BIN is required in:"
+    echo "  ${server_file}"
+    echo "  ${client_file}"
     exit 1
   fi
 
   if [[ "${server_gost_bin}" != "${client_gost_bin}" ]]; then
-    echo "GOST_BIN must be the same in configs/server.env and configs/client.env."
-    echo "  server: ${server_gost_bin}"
-    echo "  client: ${client_gost_bin}"
+    echo "GOST_BIN must be the same in the effective server and client configs."
+    echo "  ${server_file}: ${server_gost_bin}"
+    echo "  ${client_file}: ${client_gost_bin}"
     exit 1
   fi
 
@@ -51,10 +78,22 @@ check_gost_installed() {
     echo "  gost -V"
     echo
     echo "If the path is different, update GOST_BIN in:"
-    echo "  configs/server.env"
-    echo "  configs/client.env"
+    echo "  ${server_file}"
+    echo "  ${client_file}"
     exit 1
   fi
+}
+
+install_config_files() {
+  local name
+
+  for name in server.env client.env profiles.env; do
+    if [[ -f "${CONFIG_DIR}/${name}" ]]; then
+      echo "Preserving existing configuration: ${CONFIG_DIR}/${name}"
+      continue
+    fi
+    install -m 0644 "${ROOT_DIR}/configs/${name}" "${CONFIG_DIR}/${name}"
+  done
 }
 
 parse_args() {
@@ -74,12 +113,12 @@ parse_args() {
         shift
         ;;
       -h | --help)
-        echo "Usage: $0 [--no-systemd] [--role server|client|both]"
+        usage
         exit 0
         ;;
       *)
         echo "Unknown argument: $1"
-        echo "Usage: $0 [--no-systemd] [--role server|client|both]"
+        usage
         exit 1
         ;;
     esac
@@ -89,72 +128,74 @@ parse_args() {
     server | client | both) ;;
     *)
       echo "Invalid role: ${ROLE}"
-      echo "Usage: $0 [--no-systemd] [--role server|client|both]"
+      usage
       exit 1
       ;;
   esac
 }
 
-parse_args "$@"
-require_root
-check_gost_installed
+main() {
+  parse_args "$@"
+  require_root
+  check_gost_installed
 
-install -d -m 0755 "${CONFIG_DIR}"
-# Direct installs preserve existing credentials/profiles, including service configs.
-if ! command -v systemctl >/dev/null 2>&1; then NO_SYSTEMD=1; fi
-for name in server.env client.env profiles.env; do
-  if [[ "${NO_SYSTEMD}" == "1" && -f "${CONFIG_DIR}/${name}" ]]; then continue; fi
-  install -m 0644 "${ROOT_DIR}/configs/${name}" "${CONFIG_DIR}/${name}"
-done
-if [[ "${NO_SYSTEMD}" == "1" ]] || ! command -v systemctl >/dev/null 2>&1; then
-  echo "Installed configuration without systemd services: ${CONFIG_DIR}"
-  exit 0
+  install -d -m 0755 "${CONFIG_DIR}"
+  install_config_files
+  if ! command -v systemctl >/dev/null 2>&1; then NO_SYSTEMD=1; fi
+  if [[ "${NO_SYSTEMD}" == "1" ]]; then
+    echo "Installed configuration without systemd services: ${CONFIG_DIR}"
+    return 0
+  fi
+  install -d -m 0755 "${SYSTEMD_DIR}"
+  install -m 0644 "${ROOT_DIR}/systemd/gost-server.service" "${SYSTEMD_DIR}/gost-server.service"
+  install -m 0644 "${ROOT_DIR}/systemd/gost-client.service" "${SYSTEMD_DIR}/gost-client.service"
+
+  systemctl daemon-reload
+
+  case "${ROLE}" in
+    server)
+      systemctl enable gost-server.service
+      systemctl disable gost-client.service 2>/dev/null || true
+      ;;
+    client)
+      systemctl enable gost-client.service
+      systemctl disable gost-server.service 2>/dev/null || true
+      ;;
+    both)
+      systemctl enable gost-server.service
+      systemctl enable gost-client.service
+      ;;
+  esac
+
+  echo "Installed systemd services:"
+  case "${ROLE}" in
+    server)
+      echo "  gost-server.service"
+      ;;
+    client)
+      echo "  gost-client.service"
+      ;;
+    both)
+      echo "  gost-server.service"
+      echo "  gost-client.service"
+      ;;
+  esac
+  echo
+  echo "Start with:"
+  case "${ROLE}" in
+    server)
+      echo "  sudo systemctl start gost-server"
+      ;;
+    client)
+      echo "  sudo systemctl start gost-client"
+      ;;
+    both)
+      echo "  sudo systemctl start gost-server"
+      echo "  sudo systemctl start gost-client"
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
-install -d -m 0755 "${SYSTEMD_DIR}"
-install -m 0644 "${ROOT_DIR}/systemd/gost-server.service" "${SYSTEMD_DIR}/gost-server.service"
-install -m 0644 "${ROOT_DIR}/systemd/gost-client.service" "${SYSTEMD_DIR}/gost-client.service"
-
-systemctl daemon-reload
-
-case "${ROLE}" in
-  server)
-    systemctl enable gost-server.service
-    systemctl disable gost-client.service 2>/dev/null || true
-    ;;
-  client)
-    systemctl enable gost-client.service
-    systemctl disable gost-server.service 2>/dev/null || true
-    ;;
-  both)
-    systemctl enable gost-server.service
-    systemctl enable gost-client.service
-    ;;
-esac
-
-echo "Installed systemd services:"
-case "${ROLE}" in
-  server)
-    echo "  gost-server.service"
-    ;;
-  client)
-    echo "  gost-client.service"
-    ;;
-  both)
-    echo "  gost-server.service"
-    echo "  gost-client.service"
-    ;;
-esac
-echo
-echo "Start with:"
-case "${ROLE}" in
-  server)
-    echo "  sudo systemctl start gost-server"
-    ;;
-  client)
-    echo "  sudo systemctl start gost-client"
-    ;;
-  both)
-    echo "  sudo systemctl start gost-server"
-    echo "  sudo systemctl start gost-client"
-    ;;
-esac

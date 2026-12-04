@@ -225,7 +225,7 @@ curl -fsSL https://github.com/zwglass/gost_thread/raw/master/install.sh |
     bash -s -- client
 ```
 
-本地安装：
+本地安装 gost：
 
 ```bash
 sudo ./scripts/install_gost.sh

@@ -650,6 +650,43 @@ test_github_install_and_update() {
 
 }
 
+test_install_gost_config_helpers() {
+  local config_dir="${TEST_ROOT}/gost-install-config"
+
+  mkdir -p "${config_dir}"
+  printf '%s\n' \
+    "GOST_BIN='/bin/sh'" \
+    'SERVER_LISTEN=relay+tls://gostuser:test@0.0.0.0:8443' \
+    >"${config_dir}/server.env"
+  printf '%s\n' \
+    'GOST_BIN="/bin/sh"' \
+    'LOCAL_FORWARD=tcp://127.0.0.1:3333/pool.example.com:3333' \
+    'REMOTE_RELAY=relay+tls://gostuser:test@example.com:8443' \
+    >"${config_dir}/client.env"
+
+  (
+    export GOST_THREAD_CONFIG_DIR="${config_dir}"
+    # shellcheck source=/dev/null
+    . "${ROOT_DIR}/scripts/install_gost.sh"
+
+    assert_equals "/bin/sh" \
+      "$(read_env_value "${config_dir}/client.env" GOST_BIN)" \
+      "GOST_BIN quote normalization"
+    assert_equals "${config_dir}/client.env" \
+      "$(effective_config_file client.env)" \
+      "effective installed config selection"
+    check_gost_installed
+    install_config_files
+  )
+
+  assert_equals "GOST_BIN='/bin/sh'" \
+    "$(sed -n '1p' "${config_dir}/server.env")" \
+    "existing server config preservation"
+  assert_equals 'GOST_BIN="/bin/sh"' \
+    "$(sed -n '1p' "${config_dir}/client.env")" \
+    "existing client config preservation"
+}
+
 require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "missing test command: $1"
 }
@@ -661,4 +698,5 @@ test_switch_profile_and_runner
 test_krig_gost_redirect_help
 test_profile_cli
 test_github_install_and_update
+test_install_gost_config_helpers
 echo "All script tests passed."
