@@ -2,6 +2,9 @@
 
 命令在项目根目录执行。一键安装后的默认目录是 `/opt/gost_thread`。
 
+Python 本地 CLI 的新入口和参数说明见 [LOCAL_CLI.md](LOCAL_CLI.md)。本文继续
+记录现有 Bash CLI、部署脚本和兼容命令。
+
 | 大类 | 使用场景 | 配置位置 |
 | --- | --- | --- |
 | 开发 | 修改项目源码、原始配置、本地调试 | 项目 `configs/` |
@@ -201,6 +204,9 @@ GOST_THREAD_MINERS_FILE="$PWD/test-config/miners.env" \
 一键安装：
 
 ```bash
+# gost 安装
+bash <(curl -fsSL https://github.com/go-gost/gost/raw/master/install.sh) --install
+
 # 服务端
 curl -fsSL https://github.com/zwglass/gost_thread/raw/master/install.sh |
   sudo bash -s -- server

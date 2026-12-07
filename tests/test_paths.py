@@ -1,0 +1,230 @@
+"""Tests for the centralized platformdirs-backed path layout."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from platformdirs import PlatformDirs
+
+from gost_thread.base_utils.paths import (
+    AppScope,
+    DirectoryKind,
+    FileKind,
+    InvalidPathError,
+    PathLayout,
+    PathLayoutError,
+    PathOutsideRootError,
+)
+
+
+class PathLayoutTests(unittest.TestCase):
+    def test_user_scope_uses_platformdirs(self) -> None:
+        layout = PathLayout(scope=AppScope.USER)
+        expected = PlatformDirs(
+            "gost-thread",
+            appauthor=False,
+            multipath=False,
+            opinion=True,
+        )
+
+        self.assertEqual(layout.config_dir, Path(expected.user_config_dir))
+        self.assertEqual(layout.data_dir, Path(expected.user_data_dir))
+        self.assertEqual(layout.cache_dir, Path(expected.user_cache_dir))
+        self.assertEqual(layout.state_dir, Path(expected.user_state_dir))
+        self.assertEqual(layout.log_dir, Path(expected.user_log_dir))
+        self.assertEqual(layout.runtime_dir, Path(expected.user_runtime_dir))
+        self.assertEqual(layout.miners_dir, Path(expected.user_data_dir) / "miners")
+
+    def test_system_scope_uses_site_directories(self) -> None:
+        layout = PathLayout(scope=AppScope.SYSTEM)
+        expected = PlatformDirs(
+            "gost-thread",
+            appauthor=False,
+            multipath=False,
+            opinion=True,
+        )
+
+        self.assertEqual(layout.config_dir, Path(expected.site_config_dir))
+        self.assertEqual(layout.data_dir, Path(expected.site_data_dir))
+        self.assertEqual(layout.cache_dir, Path(expected.site_cache_dir))
+        self.assertEqual(layout.state_dir, Path(expected.site_state_dir))
+        self.assertEqual(layout.log_dir, Path(expected.site_log_dir))
+        self.assertEqual(layout.runtime_dir, Path(expected.site_runtime_dir))
+
+    def test_managed_files_and_subdirectories_are_derived(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            layout = PathLayout(
+                config_dir=root / "config",
+                data_dir=root / "data",
+                cache_dir=root / "cache",
+                state_dir=root / "state",
+                log_dir=root / "log",
+                runtime_dir=root / "run",
+            )
+
+            self.assertEqual(layout.file(FileKind.CONFIG), root / "config/config.toml")
+            self.assertEqual(
+                layout.file("miners_catalog"),
+                root / "config/miners.toml",
+            )
+            self.assertEqual(
+                layout.file(FileKind.RUNTIME_STATE),
+                root / "state/runtime.toml",
+            )
+            self.assertEqual(
+                layout.directory(DirectoryKind.DOWNLOADS),
+                root / "cache/miners/downloads",
+            )
+            self.assertEqual(
+                layout.directory(DirectoryKind.LOCKS),
+                root / "state/locks",
+            )
+
+    def test_environment_overrides_are_absolute_and_legacy_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            environ = {
+                "GOST_THREAD_SCOPE": "system",
+                "GOST_THREAD_CONFIG_DIR": str(root / "config"),
+                "GOST_THREAD_DATA_DIR": str(root / "data"),
+                "GOST_THREAD_CACHE_DIR": str(root / "cache"),
+                "GOST_THREAD_STATE_DIR": str(root / "state"),
+                "GOST_THREAD_LOG_DIR": str(root / "log"),
+                "GOST_THREAD_RUNTIME_DIR": str(root / "run"),
+                "PEARL_MINERS_DIR": str(root / "legacy-miners"),
+                "GOST_THREAD_CONFIG_FILE": str(root / "custom/config.toml"),
+            }
+
+            layout = PathLayout.from_environment(environ=environ)
+
+            self.assertEqual(layout.scope, AppScope.SYSTEM)
+            self.assertEqual(layout.config_dir, root / "config")
+            self.assertEqual(layout.miners_dir, root / "legacy-miners")
+            self.assertEqual(layout.config_file, root / "custom/config.toml")
+
+    def test_new_miner_override_wins_over_legacy_variable(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as second,
+        ):
+            layout = PathLayout.from_environment(
+                environ={
+                    "GOST_THREAD_MINERS_DIR": first,
+                    "PEARL_MINERS_DIR": second,
+                }
+            )
+
+            self.assertEqual(layout.miners_dir, Path(first).resolve())
+
+    def test_empty_or_relative_environment_path_is_rejected(self) -> None:
+        with self.assertRaises(InvalidPathError):
+            PathLayout.from_environment(environ={"GOST_THREAD_CONFIG_DIR": ""})
+        with self.assertRaises(InvalidPathError):
+            PathLayout.from_environment(environ={"GOST_THREAD_DATA_DIR": "relative"})
+
+    def test_filesystem_root_is_rejected(self) -> None:
+        with self.assertRaises(InvalidPathError):
+            PathLayout(config_dir=Path("/"))
+
+    def test_safe_join_rejects_parent_and_absolute_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with self.assertRaises(PathOutsideRootError):
+                PathLayout.safe_join(root, "..")
+            with self.assertRaises(PathOutsideRootError):
+                PathLayout.safe_join(root, "/tmp")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_safe_join_rejects_symlink_escape(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            root = Path(tmp).resolve()
+            (root / "escape").symlink_to(
+                Path(outside).resolve(),
+                target_is_directory=True,
+            )
+            with self.assertRaises(PathOutsideRootError):
+                PathLayout.safe_join(root, "escape", "file.txt")
+
+    def test_miner_paths_are_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = PathLayout(miners_dir=Path(tmp) / "miners")
+
+            self.assertEqual(
+                layout.miner_workdir("onezerominer"),
+                Path(tmp).resolve() / "miners/onezerominer",
+            )
+            self.assertEqual(
+                layout.miner_binary("onezerominer", "onezerominer"),
+                Path(tmp).resolve() / "miners/onezerominer/onezerominer",
+            )
+            self.assertEqual(
+                layout.miner_download_dir("onezerominer"),
+                layout.downloads_dir / "onezerominer",
+            )
+            with self.assertRaises(PathLayoutError):
+                layout.miner_workdir("../escape")
+            with self.assertRaises(PathLayoutError):
+                layout.miner_binary("onezerominer", "../binary")
+
+    def test_ensure_directories_creates_the_managed_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            layout = PathLayout(
+                config_dir=root / "config",
+                data_dir=root / "data",
+                cache_dir=root / "cache",
+                state_dir=root / "state",
+                log_dir=root / "log",
+                runtime_dir=root / "run",
+            )
+
+            layout.ensure_directories(mode=0o750)
+
+            for kind in DirectoryKind:
+                path = layout.directory(kind)
+                self.assertTrue(path.is_dir(), path)
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+
+    def test_invalid_scope_and_named_path_are_rejected(self) -> None:
+        with self.assertRaises(PathLayoutError):
+            PathLayout(scope="world")
+        layout = PathLayout()
+        with self.assertRaises(PathLayoutError):
+            layout.directory("unknown")
+        with self.assertRaises(PathLayoutError):
+            layout.file("unknown")
+
+    def test_from_environment_uses_given_mapping_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GOST_THREAD_CONFIG_DIR": "/should/not/be/read",
+                    "GOST_THREAD_SCOPE": "system",
+                },
+            ):
+                layout = PathLayout.from_environment(
+                    environ={"GOST_THREAD_CONFIG_DIR": tmp}
+                )
+
+            self.assertEqual(layout.scope, AppScope.USER)
+            self.assertEqual(layout.config_dir, Path(tmp).resolve())
+
+    def test_as_dict_contains_all_named_paths(self) -> None:
+        values = PathLayout().as_dict()
+        self.assertEqual(len(values), len(DirectoryKind) + len(FileKind))
+        self.assertIn("directory.config", values)
+        self.assertIn("file.miners_catalog", values)
+
+
+if __name__ == "__main__":
+    unittest.main()

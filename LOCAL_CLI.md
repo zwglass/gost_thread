@@ -1,0 +1,300 @@
+# GOST Thread 本地 CLI
+
+Python 本地 CLI 直接调用 `base_apis`，不依赖 HTTP 服务，也不通过 shell 拼接
+命令。入口为 `gost_thread.cli:main`，同时支持：
+
+```bash
+uv run gost-thread --help
+.venv/bin/gost-thread --help
+uv run python -m gost_thread --help
+```
+
+项目根目录原有的 Bash 文件 `./gost-thread` 仍保留用于旧命令兼容。Python CLI
+请使用 `uv run gost-thread` 或 `.venv/bin/gost-thread`。
+
+## 1. 通用选项
+
+以下选项可放在具体子命令后：
+
+```text
+--json                 输出 JSON 信封
+--config-dir PATH      覆盖 client.env、profiles.env 所在目录
+--project-dir PATH     覆盖包含 configs/、systemd/ 的项目目录
+--systemctl COMMAND    覆盖 systemctl 命令
+--timeout SECONDS      覆盖本次操作超时
+--no-sudo              系统服务操作不自动添加 sudo
+```
+
+`--json` 也可以放在子命令前：
+
+```bash
+uv run gost-thread --json status
+uv run gost-thread status --json
+```
+
+JSON 成功响应：
+
+```json
+{
+  "ok": true,
+  "data": {}
+}
+```
+
+JSON 失败响应：
+
+```json
+{
+  "ok": false,
+  "error": {
+    "type": "UnknownProfileError",
+    "message": "Unknown pool: missing"
+  }
+}
+```
+
+退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 操作成功或健康检查通过 |
+| `1` | 操作失败、服务未运行或配置错误 |
+| `2` | 命令行参数错误 |
+| `130` | 用户中断 |
+
+## 2. 服务状态
+
+查询 GOST server、GOST client 和矿工：
+
+```bash
+uv run gost-thread status
+uv run gost-thread status --json
+```
+
+默认以采矿数据链路是否正常作为退出码：GOST client 和矿工均运行时返回 `0`，
+否则返回 `1`。
+
+只查询指定 systemd unit：
+
+```bash
+uv run gost-thread status \
+  --service gost-client.service \
+  --service pearl-miner.service
+```
+
+## 3. Profiles
+
+列出 profile：
+
+```bash
+uv run gost-thread profiles list
+uv run gost-thread --json profiles list
+```
+
+查看单个 profile：
+
+```bash
+uv run gost-thread profiles show luckypool
+uv run gost-thread profiles show kryptex --json
+```
+
+校验 profile 元数据：
+
+```bash
+uv run gost-thread profiles validate
+uv run gost-thread profiles validate --json
+```
+
+当前校验范围是 pool 主机、端口范围、默认矿工和 supported miners 列表，不会
+修改配置文件，也不会启动矿工。
+
+应用 profile：
+
+```bash
+uv run gost-thread profiles use luckypool
+uv run gost-thread profiles use luckypool --miner srbminer
+uv run gost-thread profiles use luckypool --miner srbminer --no-restart
+uv run gost-thread profiles use luckypool --no-restart --json
+```
+
+传递额外的矿工参数：
+
+```bash
+uv run gost-thread profiles use luckypool \
+  --miner srbminer \
+  --miner-arg=--no-tui \
+  --miner-arg='space ; $(literal)' \
+  --no-restart
+```
+
+`--miner-arg` 只作为一个字面 argv 元素传递，不执行 shell。CLI 的 JSON 输出不
+包含完整 miner argv，只返回 `miner_args_count`，避免钱包、密码等敏感值出现在
+自动化日志中。
+
+`profiles` 的别名是 `profile`；`use` 的别名是 `switch` 和 `apply`。
+
+## 4. Miners
+
+查看所有已注册矿工：
+
+```bash
+uv run gost-thread miners status
+uv run gost-thread miners status --json
+```
+
+查看指定矿工：
+
+```bash
+uv run gost-thread miners status srbminer wildrig
+```
+
+默认安装位置来自 `PathLayout`。开发和测试可显式指定目录：
+
+```bash
+uv run gost-thread miners status \
+  --miners-dir "$PWD/test-miners" \
+  --json
+```
+
+安装缺失矿工：
+
+```bash
+# 安装全部缺失矿工
+uv run gost-thread miners install
+
+# 安装指定矿工
+uv run gost-thread miners install srbminer onezerominer
+
+# 安装缺失矿工，并更新已经安装的 GitHub 矿工
+uv run gost-thread miners install --all --update
+```
+
+显式更新：
+
+```bash
+uv run gost-thread miners update --all
+uv run gost-thread miners update wildrig onezerominer
+```
+
+部署环境可选择 system scope：
+
+```bash
+sudo uv run gost-thread miners install \
+  --scope system \
+  --miners-dir /var/lib/gost-thread/miners \
+  --all
+```
+
+启动矿工前先准备 GOST client：
+
+```bash
+uv run gost-thread miners start
+uv run gost-thread miners start --pool luckypool --miner srbminer
+uv run gost-thread miners start \
+  --pool luckypool \
+  --miner srbminer \
+  --miner-arg=--no-tui
+```
+
+停止并禁用矿工服务：
+
+```bash
+uv run gost-thread miners stop
+```
+
+`miners` 的别名是 `miner`。
+
+## 5. GOST services
+
+安装 GOST 配置和 systemd unit：
+
+```bash
+sudo uv run gost-thread services install --role client
+sudo uv run gost-thread services install --role server
+sudo uv run gost-thread services install --role both
+```
+
+只安装配置，不安装 systemd：
+
+```bash
+uv run gost-thread services install \
+  --role client \
+  --config-dir "$PWD/test-config" \
+  --no-systemd
+```
+
+查看 GOST server/client 状态：
+
+```bash
+uv run gost-thread services status
+```
+
+启动、停止或重启：
+
+```bash
+uv run gost-thread services start
+uv run gost-thread services stop
+uv run gost-thread services restart
+uv run gost-thread services start gost-server
+uv run gost-thread services start all --no-sudo
+```
+
+未指定服务时默认操作 `gost-client.service`。`all` 表示同时操作
+`gost-server.service` 和 `gost-client.service`。
+
+`services` 的别名是 `service`。
+
+## 6. HTTP API
+
+启动本地 HTTP API：
+
+```bash
+GOST_THREAD_API_TOKEN=dev-token \
+uv run gost-thread api serve \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --config-dir "$PWD/configs" \
+  --project-dir "$PWD" \
+  --no-sudo
+```
+
+Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
+[HTTP_API.md](HTTP_API.md)。
+
+## 7. 开发与部署路径
+
+在 Git 工作树中，`profiles`、`miners start/stop` 默认使用项目 `configs/`
+目录。部署时建议始终显式指定：
+
+```bash
+sudo .venv/bin/gost-thread profiles list \
+  --config-dir /etc/gost-thread
+
+sudo .venv/bin/gost-thread profiles use luckypool \
+  --config-dir /etc/gost-thread \
+  --miner srbminer
+```
+
+也可以使用兼容环境变量：
+
+```bash
+export GOST_THREAD_CONFIG_DIR=/etc/gost-thread
+export GOST_THREAD_PROJECT_DIR=/opt/gost_thread
+export GOST_THREAD_SYSTEMCTL=/usr/bin/systemctl
+```
+
+`services install` 默认写入 `/etc/gost-thread` 和
+`/etc/systemd/system`，因此通常需要 root。
+
+## 8. 当前兼容范围
+
+本次实现聚焦可直接映射到 `base_apis` 的操作：
+
+- 状态查询
+- profile 列表、查看、元数据校验和应用
+- 矿工状态、安装、更新、启动和停止
+- GOST 配置安装以及服务启动、停止、重启
+
+旧 Bash 中的 profile `add`、`update`、`remove` 等编辑能力尚未迁移到
+Python CLI，仍可通过根目录 `./gost-thread` 使用。迁移时应在应用层增加显式
+profile 编辑 API，而不是在 CLI 内直接改写 `.env` 文件。

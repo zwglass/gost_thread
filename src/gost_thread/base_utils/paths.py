@@ -1,0 +1,383 @@
+"""Centralized application path resolution.
+
+All application-owned directories and files must be obtained from
+``PathLayout``.  ``platformdirs`` provides the platform defaults; this module
+adds explicit user/system scopes, compatibility overrides, and safe joins.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from enum import StrEnum
+from pathlib import Path
+from typing import Final
+
+from platformdirs import PlatformDirs
+
+APP_NAME: Final = "gost-thread"
+CONFIG_FILE_NAME: Final = "config.toml"
+MINERS_CATALOG_FILE_NAME: Final = "miners.toml"
+RUNTIME_STATE_FILE_NAME: Final = "runtime.toml"
+
+_MINER_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+class PathLayoutError(ValueError):
+    """Base error for invalid application path configuration."""
+
+
+class InvalidPathError(PathLayoutError):
+    """Raised when a configured path is unsafe or malformed."""
+
+
+class PathOutsideRootError(PathLayoutError):
+    """Raised when a child path escapes its declared application root."""
+
+
+class AppScope(StrEnum):
+    """Select user-owned or system-wide platform directories."""
+
+    USER = "user"
+    SYSTEM = "system"
+
+    @classmethod
+    def parse(cls, value: str | AppScope) -> AppScope:
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as exc:
+            choices = ", ".join(item.value for item in cls)
+            raise PathLayoutError(
+                f"Invalid path scope {value!r}; expected one of: {choices}"
+            ) from exc
+
+
+class DirectoryKind(StrEnum):
+    """Named application directories available through ``PathLayout``."""
+
+    CONFIG = "config"
+    DATA = "data"
+    CACHE = "cache"
+    STATE = "state"
+    LOG = "log"
+    RUNTIME = "runtime"
+    MINERS = "miners"
+    DOWNLOADS = "downloads"
+    LOCKS = "locks"
+    BACKUPS = "backups"
+
+
+class FileKind(StrEnum):
+    """Named application files available through ``PathLayout``."""
+
+    CONFIG = "config"
+    MINERS_CATALOG = "miners_catalog"
+    RUNTIME_STATE = "runtime_state"
+
+
+class PathLayout:
+    """Resolve every application-owned directory and file.
+
+    ``scope="user"`` uses ``platformdirs.user_*`` paths. ``scope="system"``
+    uses ``platformdirs.site_*`` paths and never depends on the current user's
+    home directory.
+    """
+
+    def __init__(
+        self,
+        scope: AppScope | str = AppScope.USER,
+        *,
+        config_dir: str | os.PathLike[str] | None = None,
+        data_dir: str | os.PathLike[str] | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        state_dir: str | os.PathLike[str] | None = None,
+        log_dir: str | os.PathLike[str] | None = None,
+        runtime_dir: str | os.PathLike[str] | None = None,
+        miners_dir: str | os.PathLike[str] | None = None,
+        config_file: str | os.PathLike[str] | None = None,
+        miners_catalog_file: str | os.PathLike[str] | None = None,
+        runtime_state_file: str | os.PathLike[str] | None = None,
+    ) -> None:
+        self.scope = AppScope.parse(scope)
+        self._platform_dirs = PlatformDirs(
+            APP_NAME,
+            appauthor=False,
+            multipath=False,
+            opinion=True,
+        )
+
+        defaults = self._platform_defaults()
+        self.config_dir = self._resolve_directory(
+            config_dir if config_dir is not None else defaults["config"],
+            "config_dir",
+        )
+        self.data_dir = self._resolve_directory(
+            data_dir if data_dir is not None else defaults["data"],
+            "data_dir",
+        )
+        self.cache_dir = self._resolve_directory(
+            cache_dir if cache_dir is not None else defaults["cache"],
+            "cache_dir",
+        )
+        self.state_dir = self._resolve_directory(
+            state_dir if state_dir is not None else defaults["state"],
+            "state_dir",
+        )
+        self.log_dir = self._resolve_directory(
+            log_dir if log_dir is not None else defaults["log"],
+            "log_dir",
+        )
+        self.runtime_dir = self._resolve_directory(
+            runtime_dir if runtime_dir is not None else defaults["runtime"],
+            "runtime_dir",
+        )
+        self.miners_dir = self._resolve_directory(
+            miners_dir if miners_dir is not None else self.data_dir / "miners",
+            "miners_dir",
+        )
+
+        self.downloads_dir = self.safe_join(self.cache_dir, "miners", "downloads")
+        self.locks_dir = self.safe_join(self.state_dir, "locks")
+        self.backups_dir = self.safe_join(self.state_dir, "backups")
+
+        self.config_file = self._resolve_file(
+            config_file
+            if config_file is not None
+            else self.safe_join(self.config_dir, CONFIG_FILE_NAME),
+            "config_file",
+        )
+        self.miners_catalog_file = self._resolve_file(
+            miners_catalog_file
+            if miners_catalog_file is not None
+            else self.safe_join(self.config_dir, MINERS_CATALOG_FILE_NAME),
+            "miners_catalog_file",
+        )
+        self.runtime_state_file = self._resolve_file(
+            runtime_state_file
+            if runtime_state_file is not None
+            else self.safe_join(self.state_dir, RUNTIME_STATE_FILE_NAME),
+            "runtime_state_file",
+        )
+
+        self._directories = {
+            DirectoryKind.CONFIG: self.config_dir,
+            DirectoryKind.DATA: self.data_dir,
+            DirectoryKind.CACHE: self.cache_dir,
+            DirectoryKind.STATE: self.state_dir,
+            DirectoryKind.LOG: self.log_dir,
+            DirectoryKind.RUNTIME: self.runtime_dir,
+            DirectoryKind.MINERS: self.miners_dir,
+            DirectoryKind.DOWNLOADS: self.downloads_dir,
+            DirectoryKind.LOCKS: self.locks_dir,
+            DirectoryKind.BACKUPS: self.backups_dir,
+        }
+        self._files = {
+            FileKind.CONFIG: self.config_file,
+            FileKind.MINERS_CATALOG: self.miners_catalog_file,
+            FileKind.RUNTIME_STATE: self.runtime_state_file,
+        }
+
+    @classmethod
+    def from_environment(
+        cls,
+        *,
+        scope: AppScope | str | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> PathLayout:
+        """Build a layout from explicit scope or supported compatibility vars.
+
+        Directory-specific variables take precedence over ``platformdirs``
+        defaults. ``GOST_THREAD_MINERS_DIR`` takes precedence over the legacy
+        ``PEARL_MINERS_DIR`` variable.
+        """
+
+        values = os.environ if environ is None else environ
+        selected_scope = scope
+        if selected_scope is None:
+            selected_scope = values.get("GOST_THREAD_SCOPE", AppScope.USER)
+
+        miners_dir = _environment_path(values, "GOST_THREAD_MINERS_DIR")
+        if miners_dir is None:
+            miners_dir = _environment_path(values, "PEARL_MINERS_DIR")
+
+        miners_catalog_file = _environment_path(
+            values,
+            "GOST_THREAD_MINERS_CATALOG_FILE",
+        )
+        if miners_catalog_file is None:
+            miners_catalog_file = _environment_path(
+                values,
+                "GOST_THREAD_MINERS_FILE",
+            )
+
+        return cls(
+            scope=selected_scope,
+            config_dir=_environment_path(values, "GOST_THREAD_CONFIG_DIR"),
+            data_dir=_environment_path(values, "GOST_THREAD_DATA_DIR"),
+            cache_dir=_environment_path(values, "GOST_THREAD_CACHE_DIR"),
+            state_dir=_environment_path(values, "GOST_THREAD_STATE_DIR"),
+            log_dir=_environment_path(values, "GOST_THREAD_LOG_DIR"),
+            runtime_dir=_environment_path(values, "GOST_THREAD_RUNTIME_DIR"),
+            miners_dir=miners_dir,
+            config_file=_environment_path(values, "GOST_THREAD_CONFIG_FILE"),
+            miners_catalog_file=miners_catalog_file,
+            runtime_state_file=_environment_path(
+                values,
+                "GOST_THREAD_RUNTIME_STATE_FILE",
+            ),
+        )
+
+    def _platform_defaults(self) -> dict[str, Path]:
+        if self.scope is AppScope.SYSTEM:
+            return {
+                "config": Path(self._platform_dirs.site_config_dir),
+                "data": Path(self._platform_dirs.site_data_dir),
+                "cache": Path(self._platform_dirs.site_cache_dir),
+                "state": Path(self._platform_dirs.site_state_dir),
+                "log": Path(self._platform_dirs.site_log_dir),
+                "runtime": Path(self._platform_dirs.site_runtime_dir),
+            }
+        return {
+            "config": Path(self._platform_dirs.user_config_dir),
+            "data": Path(self._platform_dirs.user_data_dir),
+            "cache": Path(self._platform_dirs.user_cache_dir),
+            "state": Path(self._platform_dirs.user_state_dir),
+            "log": Path(self._platform_dirs.user_log_dir),
+            "runtime": Path(self._platform_dirs.user_runtime_dir),
+        }
+
+    @staticmethod
+    def _resolve_directory(
+        value: str | os.PathLike[str],
+        label: str,
+    ) -> Path:
+        path = _absolute_path(value, label)
+        if path.parent == path:
+            raise InvalidPathError(f"{label} must not be the filesystem root: {path}")
+        return path
+
+    @staticmethod
+    def _resolve_file(
+        value: str | os.PathLike[str],
+        label: str,
+    ) -> Path:
+        path = _absolute_path(value, label)
+        if path.parent == path:
+            raise InvalidPathError(f"{label} must not be the filesystem root: {path}")
+        return path
+
+    @staticmethod
+    def safe_join(root: Path, *parts: str | os.PathLike[str]) -> Path:
+        """Join a path and guarantee it remains inside ``root``.
+
+        Resolving the candidate also catches existing symlink components that
+        point outside the root.
+        """
+
+        resolved_root = _absolute_path(root, "path root")
+        candidate = resolved_root.joinpath(*parts).resolve(strict=False)
+        try:
+            candidate.relative_to(resolved_root)
+        except ValueError as exc:
+            raise PathOutsideRootError(
+                f"Path {candidate} escapes application root {resolved_root}"
+            ) from exc
+        return candidate
+
+    def directory(
+        self,
+        kind: DirectoryKind | str,
+        *parts: str | os.PathLike[str],
+    ) -> Path:
+        """Return a managed directory, optionally with a safe child path."""
+
+        try:
+            normalized = DirectoryKind(kind)
+        except ValueError as exc:
+            raise PathLayoutError(f"Unknown directory kind: {kind!r}") from exc
+        return self.safe_join(self._directories[normalized], *parts)
+
+    def file(self, kind: FileKind | str) -> Path:
+        """Return a managed file path."""
+
+        try:
+            normalized = FileKind(kind)
+        except ValueError as exc:
+            raise PathLayoutError(f"Unknown file kind: {kind!r}") from exc
+        return self._files[normalized]
+
+    def miner_workdir(self, miner_id: str) -> Path:
+        """Return the installation directory for one miner."""
+
+        if not _MINER_ID_RE.fullmatch(miner_id):
+            raise PathLayoutError(f"Invalid miner id: {miner_id!r}")
+        return self.safe_join(self.miners_dir, miner_id)
+
+    def miner_binary(
+        self,
+        miner_id: str,
+        binary_name: str,
+    ) -> Path:
+        """Return a miner executable path within its managed work directory."""
+
+        binary_path = Path(binary_name)
+        if (
+            binary_name in {"", ".", ".."}
+            or binary_path.is_absolute()
+            or len(binary_path.parts) != 1
+            or binary_path.name != binary_name
+        ):
+            raise PathLayoutError(f"Invalid miner binary name: {binary_name!r}")
+        return self.safe_join(self.miner_workdir(miner_id), binary_name)
+
+    def miner_download_dir(self, miner_id: str) -> Path:
+        """Return a per-miner download staging directory."""
+
+        if not _MINER_ID_RE.fullmatch(miner_id):
+            raise PathLayoutError(f"Invalid miner id: {miner_id!r}")
+        return self.safe_join(self.downloads_dir, miner_id)
+
+    def ensure_directories(self, *, mode: int = 0o700) -> None:
+        """Create all managed directories using private permissions."""
+
+        if mode & 0o777 != mode:
+            raise InvalidPathError(f"Invalid directory mode: {mode:#o}")
+        for kind in DirectoryKind:
+            self._directories[kind].mkdir(parents=True, mode=mode, exist_ok=True)
+
+    def as_dict(self) -> dict[str, str]:
+        """Return stable, non-secret paths for diagnostics and CLI output."""
+
+        result = {
+            f"directory.{kind.value}": str(path)
+            for kind, path in self._directories.items()
+        }
+        result.update(
+            {
+                f"file.{kind.value}": str(path)
+                for kind, path in self._files.items()
+            }
+        )
+        return result
+
+
+def _environment_path(
+    environ: Mapping[str, str],
+    name: str,
+) -> str | None:
+    value = environ.get(name)
+    if value is None:
+        return None
+    if not value.strip():
+        raise InvalidPathError(f"{name} must not be empty")
+    return value
+
+
+def _absolute_path(value: str | os.PathLike[str], label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise InvalidPathError(f"{label} must be absolute: {path}")
+    return path.resolve(strict=False)

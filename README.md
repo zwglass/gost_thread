@@ -42,6 +42,10 @@ logs/
 
 CLI usage: [CLI.md](CLI.md)
 
+Python local CLI usage: [LOCAL_CLI.md](LOCAL_CLI.md)
+
+HTTP API usage: [HTTP_API.md](HTTP_API.md)
+
 ## Requirements
 
 Install `gost` first and make sure the path matches `GOST_BIN` in the env files.
