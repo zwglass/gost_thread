@@ -61,14 +61,14 @@ target_port = 3333
 [gpus.rtx3090]
 lock_core_clock = 1470
 core_clock_offset = 180
-memory_clock_offset = 405
+memory_clock = 405
 
 [gpus.rtx5070]
-lock_core_clock = 2497
-core_clock_offset = 180
-memory_clock_offset = 810
+lock_core_clock = 2662
+core_clock_offset = 220
+memory_clock = 405
 
 [gpus.rtx5070ti]
-lock_core_clock = 2287
-core_clock_offset = 180
-memory_clock_offset = 810
+lock_core_clock = 2527
+core_clock_offset = 220
+memory_clock = 810

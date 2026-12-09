@@ -7,8 +7,13 @@ owned here and cannot be overridden by configuration files.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
+
+from gost_thread.base_utils.config_store import ConfigStore, ConfigStoreError
+from gost_thread.base_utils.nvidia_gpu_status import CommandRunner, NvidiaGPUStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +33,40 @@ class ProfileSpec:
 
 def _args(*values: str) -> tuple[str, ...]:
     return tuple(values)
+
+
+MINER_GPU_CLOCK_ARGUMENTS: Final = {
+    "krig-miner": (
+        ("--gpu-cclock", "lock_core_clock"),
+        ("--gpu-coffset", "core_clock_offset"),
+        ("--gpu-mclock", "memory_clock"),
+    ),
+    "mhminer": (
+        ("--cclk", "lock_core_clock"),
+        ("--coff", "core_clock_offset"),
+        ("--mclk", "memory_clock"),
+    ),
+    "onezerominer": (
+        ("--cclk", "lock_core_clock"),
+        ("--coff", "core_clock_offset"),
+        ("--mclk", "memory_clock"),
+    ),
+    "peakminer": (
+        ("--gpu-lcore", "lock_core_clock"),
+        ("--gpu-core", "core_clock_offset"),
+        ("--gpu-lmem", "memory_clock"),
+    ),
+    "srbminer": (
+        ("--gpu-cclock0", "lock_core_clock"),
+        ("--gpu-coffset0", "core_clock_offset"),
+        ("--gpu-mclock0", "memory_clock"),
+    ),
+    "wildrig": (
+        ("--gpu-core-clock", "lock_core_clock"),
+        ("--gpu-core-offset", "core_clock_offset"),
+        ("--gpu-memory-clock", "memory_clock"),
+    ),
+}
 
 
 PROFILE_SPECS: Final[dict[str, ProfileSpec]] = {
@@ -235,6 +274,102 @@ def get_profile_spec(name: str) -> ProfileSpec:
         raise ValueError(
             f"Unknown code-defined profile {name!r}; available: {available}"
         ) from exc
+
+
+def get_miner_gpu_arguments(
+    *,
+    miner: str,
+    config_file: Path,
+    command_runner: CommandRunner | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return configured clock arguments for a supported miner."""
+
+    options = MINER_GPU_CLOCK_ARGUMENTS.get(miner)
+    if options is None:
+        return ()
+
+    try:
+        gpu_names = NvidiaGPUStatus(
+            command_runner=command_runner,
+            environ=environ,
+        ).get_gpu_names()
+    except (RuntimeError, ValueError):
+        return ()
+    if not gpu_names:
+        return ()
+
+    config_path = Path(config_file)
+    try:
+        document = ConfigStore(
+            config_file=config_path,
+            backup_dir=config_path.parent / ".backups",
+        ).read()
+    except ConfigStoreError:
+        return ()
+
+    gpus = document.get("gpus")
+    if not isinstance(gpus, Mapping):
+        return ()
+
+    gpu_config = _find_gpu_config(gpus, gpu_names)
+    if not isinstance(gpu_config, Mapping):
+        return ()
+
+    arguments: list[str] = []
+    for flag, key in options:
+        value = gpu_config.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        arguments.extend((flag, str(value)))
+    return tuple(arguments)
+
+
+def get_krig_gpu_arguments(
+    *,
+    config_file: Path,
+    command_runner: CommandRunner | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Backward-compatible krig-miner GPU clock argument helper."""
+
+    return get_miner_gpu_arguments(
+        miner="krig-miner",
+        config_file=config_file,
+        command_runner=command_runner,
+        environ=environ,
+    )
+
+
+def _find_gpu_config(
+    gpus: Mapping[object, object],
+    gpu_names: tuple[str, ...],
+) -> Mapping[object, object] | None:
+    for gpu_name in gpu_names:
+        value = gpus.get(gpu_name)
+        if isinstance(value, Mapping):
+            return value
+
+    normalized_config = {
+        _normalize_gpu_name(str(name)): value
+        for name, value in gpus.items()
+        if isinstance(value, Mapping)
+    }
+    for gpu_name in gpu_names:
+        value = normalized_config.get(_normalize_gpu_name(gpu_name))
+        if value is not None:
+            return value
+    return None
+
+
+def _normalize_gpu_name(name: str) -> str:
+    return "".join(
+        character
+        for character in name.casefold()
+        .replace("nvidia", "")
+        .replace("geforce", "")
+        if character.isalnum()
+    )
 
 
 def validate_profile_names(names: object) -> None:

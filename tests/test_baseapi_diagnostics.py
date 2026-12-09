@@ -187,6 +187,33 @@ class BaseApiDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result.gpus[0].memory_used, 18432)
         self.assertEqual(result.processes[0].pid, 456)
 
+    def test_gpu_utility_returns_names_without_full_status_query(self) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def runner(
+            arguments: object,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)  # type: ignore[arg-type]
+            calls.append(argv)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\nNVIDIA GeForce RTX 4090\n",
+                "",
+            )
+
+        names = NvidiaGPUStatus(command_runner=runner).get_gpu_names()
+
+        self.assertEqual(
+            names,
+            ("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 4090"),
+        )
+        self.assertEqual(
+            calls,
+            [("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")],
+        )
+
     def test_journal_utility_returns_structured_lines(self) -> None:
         def runner(
             arguments: object,

@@ -247,6 +247,22 @@ class NvidiaGPUStatus:
             command_runner=self._command_runner,
         )
 
+    def get_gpu_names(self) -> tuple[str, ...]:
+        """Return NVIDIA GPU names without querying unrelated device details."""
+
+        gpu_result = self.get_command_result(
+            "--query-gpu=name",
+            "--format=csv,noheader",
+        )
+        if not gpu_result.succeeded:
+            raise RuntimeError(f"nvidia-smi 执行失败: {gpu_result.stderr}")
+
+        return tuple(
+            name
+            for row in csv.reader(io.StringIO(gpu_result.stdout))
+            if row and (name := row[0].strip())
+        )
+
     def get_info(self) -> TypeGPUStatusResponse:
         """获取 NVIDIA GPU 信息及运行进程。"""
 

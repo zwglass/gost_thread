@@ -20,9 +20,9 @@ sudo ./pearly --device 0 pool \
   --dashboard on
 
 # Run onezerominer
-sudo ./onezerominer --algo pearl --pool stratum+tcp://127.0.0.1:3333 --wallet prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma --worker double5070ti --cclk 2287 \
-  --coff 180 \
-  --mclk 810 \
+sudo ./onezerominer --algo pearl --pool stratum+tcp://127.0.0.1:3333 --wallet prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma --worker double5070ti --cclk 2550 \
+  --coff 220 \
+  --mclk 405 \
   --fan 50 \
   --pass x
 

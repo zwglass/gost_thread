@@ -26,6 +26,7 @@ from gost_thread.base_apis.baseapi_install_gost import BaseApiInstallGost
 from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
 from gost_thread.base_apis.baseapi_profiles import (
     PROFILE_SPECS,
+    get_miner_gpu_arguments,
     validate_profile_miners,
     validate_profile_names,
 )
@@ -1162,6 +1163,15 @@ class BaseApiSwitchProfile:
                 _replace_placeholders(argument, replacements)
                 for argument in configured
             )
+        arguments = (
+            *arguments,
+            *get_miner_gpu_arguments(
+                miner=miner,
+                config_file=self.config_file,
+                command_runner=self._command_runner,
+                environ=self.environment,
+            )
+        )
         return (*arguments, *extra_args)
 
     @staticmethod

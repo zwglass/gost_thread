@@ -157,12 +157,229 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
         result = api.switch("kryptex", miner="krig-miner")
 
         self.assertEqual(result.krig_redirect_action, "enable")
-        self.assertEqual(calls[0][0], (str(redirect), "enable"))
+        redirect_call = calls[-1]
+        self.assertEqual(redirect_call[0], (str(redirect), "enable"))
         self.assertEqual(
-            calls[0][1]["KRIG_GOST_POOL_HOST"],
+            redirect_call[1]["KRIG_GOST_POOL_HOST"],
             "prl.kryptex.network",
         )
-        self.assertEqual(calls[0][1]["KRIG_GOST_LOCAL_PORT"], "8048")
+        self.assertEqual(redirect_call[1]["KRIG_GOST_LOCAL_PORT"], "8048")
+
+    def test_krig_miner_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "kryptex",
+            miner="krig-miner",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--gpu-cclock",
+                "1470",
+                "--gpu-coffset",
+                "180",
+                "--gpu-mclock",
+                "405",
+            ),
+        )
+
+    def test_krig_miner_omits_gpu_clock_arguments_without_gpu_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 4090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "kryptex",
+            miner="krig-miner",
+        )
+
+        self.assertNotIn("--gpu-cclock", result.miner_args)
+        self.assertNotIn("--gpu-coffset", result.miner_args)
+        self.assertNotIn("--gpu-mclock", result.miner_args)
+
+    def test_mhminer_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "peryn",
+            miner="mhminer",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--cclk",
+                "1470",
+                "--coff",
+                "180",
+                "--mclk",
+                "405",
+            ),
+        )
+
+    def test_onezerominer_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "peryn",
+            miner="onezerominer",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--cclk",
+                "1470",
+                "--coff",
+                "180",
+                "--mclk",
+                "405",
+            ),
+        )
+
+    def test_peakminer_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "herominers",
+            miner="peakminer",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--gpu-lcore",
+                "1470",
+                "--gpu-core",
+                "180",
+                "--gpu-lmem",
+                "405",
+            ),
+        )
+
+    def test_srbminer_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "luckypool",
+            miner="srbminer",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--gpu-cclock0",
+                "1470",
+                "--gpu-coffset0",
+                "180",
+                "--gpu-mclock0",
+                "405",
+            ),
+        )
+
+    def test_wildrig_adds_gpu_clock_arguments_from_matching_config(
+        self,
+    ) -> None:
+        def runner(
+            arguments: Any,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        result = self.api(command_runner=runner).switch(
+            "pearlhash",
+            miner="wildrig",
+        )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--gpu-core-clock",
+                "1470",
+                "--gpu-core-offset",
+                "180",
+                "--gpu-memory-clock",
+                "405",
+            ),
+        )
 
 
 if __name__ == "__main__":
