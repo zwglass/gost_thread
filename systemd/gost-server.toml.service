@@ -1,0 +1,16 @@
+[Unit]
+Description=GOST Relay TLS Server (TOML)
+Documentation=https://github.com/go-gost/gost
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@
+ExecStart=@PYTHON@ -m gost_thread services exec gost-server --config-dir @CONFIG_DIR@
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

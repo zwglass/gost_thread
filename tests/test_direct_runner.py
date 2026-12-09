@@ -1,44 +1,156 @@
-"""Exercise direct mode without real miners, systemd, or network downloads."""
+"""Exercise the Python direct runner without real miners or systemd."""
+
+from __future__ import annotations
+
+import ast
 import os
-from pathlib import Path
-import shlex
 import socket
 import subprocess
 import tempfile
+from pathlib import Path
+
+import tomli_w
 
 ROOT = Path(__file__).resolve().parents[1]
-with tempfile.TemporaryDirectory() as tmp:
-    directory = Path(tmp)
-    def executable(name, body):
-        path = directory / name
-        path.write_text(body)
-        path.chmod(0o755)
-        return str(path)
-    executable('timeout', '#!/usr/bin/env python3\nimport subprocess,sys\ntry: sys.exit(subprocess.call(sys.argv[2:], timeout=float(sys.argv[1])))\nexcept subprocess.TimeoutExpired: sys.exit(124)\n')
-    executable('systemctl', '#!/bin/sh\ntouch "' + tmp + '/systemctl-called"\nexit 99\n')
-    gost = executable('gost', '#!/usr/bin/env python3\nimport socket,sys\na=sys.argv[1].split("://")[1].split("/")[0]\nh,p=a.rsplit(":",1)\ns=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((h,int(p)));s.listen()\nwhile True:\n c,_=s.accept();c.close()\n')
-    miner = executable('miner', '#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(' + repr(tmp + '/args') + ').write_text(repr(sys.argv[1:]))\n')
+
+
+def executable(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary)
+    config_dir = root / "config"
+    config_dir.mkdir()
+    miners_dir = root / "miners"
+    miner_bin = miners_dir / "srbminer/SRBMiner-MULTI"
+    miner_bin.parent.mkdir(parents=True)
+    args_file = root / "args"
+    executable(
+        miner_bin,
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(args_file)!r}).write_text(repr(sys.argv[1:]))\n",
+    )
+
     with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
+        listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    client = f'GOST_BIN={shlex.quote(gost)}\nLOCAL_FORWARD=tcp://127.0.0.1:{port}/pool:1234\nREMOTE_RELAY=relay+tls://example:8443\n'
-    runtime = f'MINER_BIN={shlex.quote(miner)}\nMINER_WORKDIR={shlex.quote(tmp)}\nMINER_POOL=tcp://127.0.0.1:{port}\nMINER_ARG_COUNT=2\nMINER_ARG_0={shlex.quote("space ; $(literal)")}\nMINER_ARG_1=\x27\x27\n'
-    (directory / 'client.env').write_text(client)
-    (directory / 'miner.env').write_text(runtime)
-    env = dict(os.environ, PATH=tmp + ':' + os.environ['PATH'], GOST_THREAD_CONFIG_DIR=tmp)
-    command = [str(ROOT / 'scripts/run_pearl_miners_direct.sh')]
-    subprocess.run(command, env=env, check=True, timeout=15)
-    assert (directory / 'args').read_text() == repr(['space ; $(literal)', ''])
-    assert (directory / 'client.env').read_text() == client
-    assert (directory / 'miner.env').read_text() == runtime
+
+    gost = executable(
+        root / "gost",
+        "#!/usr/bin/env python3\n"
+        "import socket,sys\n"
+        "target=sys.argv[1].split('://',1)[1].split('/',1)[0]\n"
+        "host,port=target.rsplit(':',1)\n"
+        "server=socket.socket()\n"
+        "server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+        "server.bind((host,int(port)))\n"
+        "server.listen()\n"
+        "while True:\n"
+        " connection,_=server.accept()\n"
+        " connection.close()\n",
+    )
+    config_dir.joinpath("config.toml").write_text(
+        tomli_w.dumps(
+            {
+                "schema_version": 1,
+                "gost": {
+                    "server": {
+                        "listen": "relay+tls://example:8443",
+                    },
+                    "client": {
+                        "local_forward": f"tcp://127.0.0.1:{port}/pool:1234",
+                        "remote_relay": "relay+tls://example:8443",
+                    },
+                },
+                "profile_defaults": {
+                    "default_pool": "luckypool",
+                    "local_listen": f"tcp://127.0.0.1:{port}",
+                    "worker_name": "rtx3090",
+                    "wallet_address": "wallet",
+                },
+                "profiles": {
+                    "luckypool": {
+                        "target_host": "pool",
+                        "target_port": 1234,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config_dir.joinpath("miners.toml").write_text(
+        (ROOT / "configs/miners.example.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    config_before = config_dir.joinpath("config.toml").read_bytes()
+
+    environment = dict(
+        os.environ,
+        PATH=f"{root}:{os.environ['PATH']}",
+    )
+    command = [
+        str(ROOT / ".venv/bin/python"),
+        "-m",
+        "gost_thread",
+        "run",
+        "direct",
+        "--config-dir",
+        str(config_dir),
+        "--miners-dir",
+        str(miners_dir),
+        "--miner",
+        "srbminer",
+        "--miner-arg",
+        "space ; $(literal)",
+        "--miner-arg",
+        "",
+    ]
+    completed = subprocess.run(
+        command,
+        env=environment,
+        check=False,
+        timeout=20,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(completed.stdout + completed.stderr)
+    expected_args = (
+        "--disable-cpu",
+        "--algorithm",
+        "pearlhash",
+        "--pool",
+        f"127.0.0.1:{port}",
+        "--wallet",
+        "wallet.rtx3090",
+        "--password",
+        "x",
+        "space ; $(literal)",
+        "",
+    )
+    actual_args = tuple(ast.literal_eval(args_file.read_text()))
+    assert actual_args == expected_args, (actual_args, expected_args)
+    assert config_dir.joinpath("config.toml").read_bytes() == config_before
+    assert not config_dir.joinpath("runtime.toml").exists()
+
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('127.0.0.1', port))
+        listener.bind(("127.0.0.1", port))
         listener.listen()
-        result = subprocess.run(command, env=env, timeout=10, capture_output=True)
-        assert result.returncode != 0 and b'already in use' in result.stdout
-        listener.settimeout(2)
-        connection, _ = listener.accept()
-        connection.close()
-    assert not (directory / 'systemctl-called').exists()
-print('Direct runner tests passed.')
+        blocked = subprocess.run(
+            command,
+            env=environment,
+            check=False,
+            timeout=10,
+            capture_output=True,
+            text=True,
+        )
+    assert blocked.returncode != 0
+    assert "already in use" in (blocked.stdout + blocked.stderr)
+
+print("Direct runner tests passed.")

@@ -262,7 +262,7 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                     config_dir=(
                         self.profile_config_dir
                         if self.profile_config_dir is not None
-                        else self.miner_env_file.parent
+                        else self.runtime_file.parent
                     ),
                     restart_services=False,
                     systemctl_command=self.systemctl_command,
@@ -323,7 +323,7 @@ def start_miner(
     miner_args: Sequence[str] = (),
     systemctl_command: str | Sequence[str] | None = None,
     use_sudo: bool | None = None,
-    miner_env_file: str | os.PathLike[str] | None = None,
+    runtime_file: str | os.PathLike[str] | None = None,
     profile_switcher: ProfileSwitcher | None = None,
     config_dir: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -340,7 +340,7 @@ def start_miner(
     return BaseApiStartMiners(
         systemctl_command=systemctl_command,
         use_sudo=use_sudo,
-        miner_env_file=miner_env_file,
+        runtime_file=runtime_file,
         profile_switcher=profile_switcher,
         config_dir=config_dir,
         timeout=timeout,
@@ -365,7 +365,7 @@ def start_miners(
     miner_args: Sequence[str] = (),
     systemctl_command: str | Sequence[str] | None = None,
     use_sudo: bool | None = None,
-    miner_env_file: str | os.PathLike[str] | None = None,
+    runtime_file: str | os.PathLike[str] | None = None,
     profile_switcher: ProfileSwitcher | None = None,
     config_dir: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -382,7 +382,7 @@ def start_miners(
     return BaseApiStartMiners(
         systemctl_command=systemctl_command,
         use_sudo=use_sudo,
-        miner_env_file=miner_env_file,
+        runtime_file=runtime_file,
         profile_switcher=profile_switcher,
         config_dir=config_dir,
         timeout=timeout,

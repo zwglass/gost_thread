@@ -10,3 +10,9 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+
+# User and generated TOML configuration.
+configs/config.toml
+configs/miners.toml
+configs/runtime.toml
+configs/.backups/

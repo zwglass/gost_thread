@@ -18,11 +18,46 @@ uv run python -m gost_thread --help
 
 ```text
 --json                 输出 JSON 信封
---config-dir PATH      覆盖 client.env、profiles.env 所在目录
+--config-dir PATH      覆盖 config.toml、miners.toml 所在目录
 --project-dir PATH     覆盖包含 configs/、systemd/ 的项目目录
 --systemctl COMMAND    覆盖 systemctl 命令
 --timeout SECONDS      覆盖本次操作超时
 --no-sudo              系统服务操作不自动添加 sudo
+```
+
+## 配置要求
+
+Python 运行时只读取 `config.toml`、`miners.toml` 和生成的
+`runtime.toml`。`config.toml` 缺失时直接报错，不会回退读取
+`profiles.env` 或 `client.env`：
+
+```bash
+.venv/bin/gost-thread config validate
+.venv/bin/gost-thread config show
+```
+
+`config show` 默认遮蔽密码、钱包、relay 地址和敏感矿工参数。
+
+`config.toml`、`miners.toml` 和 `runtime.toml` 不接受 `bin`、`binary`、
+`workdir`、`ld_library_path` 或 `miners_dir`。GOST 路径由
+`BaseApiInstallGost` 解析，矿工路径和工作目录由
+`BaseApiInstallMiners.get_miner_path()` / `get_miner_workdir()` 根据
+`PathLayout` 派生。
+
+## 前台运行
+
+direct runner 已完全由 Python 实现，不读写 env 运行状态：
+
+```bash
+.venv/bin/gost-thread run direct \
+  --pool luckypool \
+  --miner srbminer
+```
+
+需要安装矿工 systemd 服务时：
+
+```bash
+sudo .venv/bin/gost-thread miners install --all --install-service
 ```
 
 `--json` 也可以放在子命令前：

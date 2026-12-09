@@ -1,0 +1,401 @@
+"""SQLite persistence for the identity-aware API gateway."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Iterator
+from uuid import uuid4
+
+from gost_thread.http_api.auth import AuthPrincipal
+
+
+class GatewayStoreError(ValueError):
+    """Base class for gateway registry failures."""
+
+
+class InvalidEnrollmentCode(GatewayStoreError):
+    """Raised when an enrollment code is invalid or already consumed."""
+
+
+class NodeNotFound(GatewayStoreError):
+    """Raised when a node is not registered."""
+
+
+@dataclass(frozen=True, slots=True)
+class UserRecord:
+    id: int
+    issuer: str
+    subject: str
+    display_name: str
+    roles: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeRecord:
+    id: str
+    owner_user_id: int
+    name: str
+    endpoint: str
+    status: str
+    created_at: str
+    last_seen_at: str | None
+    revoked_at: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "endpoint": self.endpoint,
+            "status": self.status,
+            "created_at": self.created_at,
+            "last_seen_at": self.last_seen_at,
+            "revoked_at": self.revoked_at,
+        }
+
+
+_SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    roles_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (issuer, subject)
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id),
+    name TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS nodes_owner_idx
+    ON nodes(owner_user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS enrollment_codes (
+    code_hash TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_identity TEXT,
+    node_id TEXT,
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    request_id TEXT,
+    source_ip TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _timestamp(value: datetime) -> str:
+    return value.isoformat()
+
+
+def _code_hash(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+class GatewayStore:
+    """Persist user, node, enrollment, and audit state on one gateway."""
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(path)
+        self.initialize()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(
+            self.path,
+            timeout=10,
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.executescript(_SCHEMA)
+            connection.execute("PRAGMA journal_mode = WAL")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+
+    def upsert_user(self, principal: AuthPrincipal) -> UserRecord:
+        now = _timestamp(_utc_now())
+        roles_json = json.dumps(
+            sorted(set(principal.roles)),
+            separators=(",", ":"),
+        )
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO users (
+                    issuer, subject, display_name, roles_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(issuer, subject) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    roles_json = excluded.roles_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    principal.issuer,
+                    principal.subject,
+                    principal.display_name,
+                    roles_json,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT id, issuer, subject, display_name, roles_json
+                FROM users
+                WHERE issuer = ? AND subject = ?
+                """,
+                (principal.issuer, principal.subject),
+            ).fetchone()
+        if row is None:
+            raise GatewayStoreError("could not persist gateway user")
+        return self._user_record(row)
+
+    def issue_enrollment_code(
+        self,
+        owner_user_id: int,
+        *,
+        lifetime_seconds: int = 600,
+    ) -> tuple[str, datetime]:
+        if lifetime_seconds <= 0:
+            raise ValueError("enrollment code lifetime must be positive")
+        code = secrets.token_urlsafe(24)
+        created = _utc_now()
+        expires = created + timedelta(seconds=lifetime_seconds)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO enrollment_codes (
+                    code_hash, owner_user_id, created_at, expires_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    _code_hash(code),
+                    owner_user_id,
+                    _timestamp(created),
+                    _timestamp(expires),
+                ),
+            )
+        return code, expires
+
+    def consume_enrollment_code(
+        self,
+        code: str,
+        *,
+        name: str,
+        endpoint: str,
+    ) -> tuple[NodeRecord, int]:
+        now = _utc_now()
+        now_text = _timestamp(now)
+        code_digest = _code_hash(code)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT owner_user_id, expires_at, used_at
+                FROM enrollment_codes
+                WHERE code_hash = ?
+                """,
+                (code_digest,),
+            ).fetchone()
+            if row is None or row["used_at"] is not None:
+                raise InvalidEnrollmentCode(
+                    "enrollment code is invalid or already used"
+                )
+            if datetime.fromisoformat(row["expires_at"]) <= now:
+                raise InvalidEnrollmentCode("enrollment code has expired")
+            owner_user_id = int(row["owner_user_id"])
+            node_id = uuid4().hex
+            connection.execute(
+                """
+                UPDATE enrollment_codes
+                SET used_at = ?
+                WHERE code_hash = ?
+                """,
+                (now_text, code_digest),
+            )
+            connection.execute(
+                """
+                INSERT INTO nodes (
+                    id, owner_user_id, name, endpoint, status, created_at
+                ) VALUES (?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    node_id,
+                    owner_user_id,
+                    name,
+                    endpoint,
+                    now_text,
+                ),
+            )
+            node_row = connection.execute(
+                """
+                SELECT id, owner_user_id, name, endpoint, status,
+                       created_at, last_seen_at, revoked_at
+                FROM nodes
+                WHERE id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+        if node_row is None:
+            raise GatewayStoreError("could not create gateway node")
+        return self._node_record(node_row), owner_user_id
+
+    def list_nodes(self) -> tuple[NodeRecord, ...]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, owner_user_id, name, endpoint, status,
+                       created_at, last_seen_at, revoked_at
+                FROM nodes
+                ORDER BY created_at, id
+                """
+            ).fetchall()
+        return tuple(self._node_record(row) for row in rows)
+
+    def get_node(self, node_id: str) -> NodeRecord:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, owner_user_id, name, endpoint, status,
+                       created_at, last_seen_at, revoked_at
+                FROM nodes
+                WHERE id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+        if row is None:
+            raise NodeNotFound("node does not exist")
+        return self._node_record(row)
+
+    def touch_node(self, node_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE nodes
+                SET last_seen_at = ?
+                WHERE id = ?
+                """,
+                (_timestamp(_utc_now()), node_id),
+            )
+
+    def revoke_node(self, node_id: str) -> NodeRecord:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            updated = connection.execute(
+                """
+                UPDATE nodes
+                SET status = 'revoked', revoked_at = ?
+                WHERE id = ?
+                """,
+                (now, node_id),
+            ).rowcount
+        if not updated:
+            raise NodeNotFound("node does not exist")
+        return self.get_node(node_id)
+
+    def record_audit(
+        self,
+        *,
+        actor_identity: str | None,
+        node_id: str | None,
+        action: str,
+        result: str,
+        request_id: str | None,
+        source_ip: str | None,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO audit_events (
+                    actor_identity, node_id, action, result,
+                    request_id, source_ip, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    actor_identity,
+                    node_id,
+                    action,
+                    result,
+                    request_id,
+                    source_ip,
+                    _timestamp(_utc_now()),
+                ),
+            )
+
+    @staticmethod
+    def _user_record(row: sqlite3.Row) -> UserRecord:
+        roles = json.loads(row["roles_json"])
+        return UserRecord(
+            id=int(row["id"]),
+            issuer=str(row["issuer"]),
+            subject=str(row["subject"]),
+            display_name=str(row["display_name"]),
+            roles=tuple(str(role) for role in roles),
+        )
+
+    @staticmethod
+    def _node_record(row: sqlite3.Row) -> NodeRecord:
+        return NodeRecord(
+            id=str(row["id"]),
+            owner_user_id=int(row["owner_user_id"]),
+            name=str(row["name"]),
+            endpoint=str(row["endpoint"]),
+            status=str(row["status"]),
+            created_at=str(row["created_at"]),
+            last_seen_at=(
+                str(row["last_seen_at"])
+                if row["last_seen_at"] is not None
+                else None
+            ),
+            revoked_at=(
+                str(row["revoked_at"])
+                if row["revoked_at"] is not None
+                else None
+            ),
+        )

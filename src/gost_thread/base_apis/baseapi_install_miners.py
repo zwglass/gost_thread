@@ -1,10 +1,9 @@
 """Install, update, and locate Pearl miners in the user data directory.
 
-This is the Python equivalent of ``scripts/install_pearl_miners.sh``.  The
-installer uses only Python standard-library networking and archive support,
-stages every installation before activation, verifies published GitHub
-SHA-256 digests when available, and restores the previous installation if an
-archive activation fails.
+The installer uses only Python standard-library networking and archive support,
+stages every installation before activation, verifies published GitHub SHA-256
+digests when available, and restores the previous installation if an archive
+activation fails.
 """
 
 from __future__ import annotations
@@ -14,9 +13,13 @@ import hmac
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -25,10 +28,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from gost_thread.base_utils.request_signature import sign_request
 from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.config import ConfigError, load_miner_catalog
 
 DEFAULT_GITHUB_API_BASE: Final = "https://api.github.com"
 DEFAULT_TIMEOUT_SECONDS: Final = 30.0
@@ -36,9 +41,13 @@ DEFAULT_DOWNLOAD_RETRIES: Final = 3
 DEFAULT_RETRY_DELAY_SECONDS: Final = 0.25
 DOWNLOAD_CHUNK_SIZE: Final = 1024 * 1024
 RELEASE_METADATA_FILE: Final = ".gost-thread-release.env"
+ARTIFACT_METADATA_FILE: Final = "artifact.json"
 
 _MINER_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _URL_OPENER = Callable[..., Any]
+_ARTIFACT_LOCKS: dict[str, threading.Lock] = {}
+_ARTIFACT_LOCKS_GUARD: Final = threading.Lock()
 
 
 class MinerInstallError(RuntimeError):
@@ -75,6 +84,14 @@ class MinerSource(StrEnum):
     MANUAL = "manual"
     FIXED = "fixed"
     GITHUB = "github"
+
+
+class MinerDownloadSource(StrEnum):
+    """Where this computer obtains GitHub miner artifacts."""
+
+    AUTO = "auto"
+    GITHUB = "github"
+    GATEWAY = "gateway"
 
 
 class MinerInstallType(StrEnum):
@@ -153,10 +170,57 @@ class MinerInstallResult:
 
 
 @dataclass(frozen=True, slots=True)
+class MinerServiceInstallResult:
+    unit_file: Path
+    enabled: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "unit_file": str(self.unit_file),
+            "enabled": self.enabled,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class _SelectedAsset:
     name: str
     url: str
     digest: str
+    gateway_api: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MinerArtifact:
+    """One verified miner artifact from the gateway cache."""
+
+    miner_id: str
+    release_tag: str
+    asset_name: str
+    digest: str
+    path: Path
+    size: int
+
+    @property
+    def digest_value(self) -> str:
+        return f"sha256:{self.digest}"
+
+    @property
+    def artifact_path(self) -> str:
+        return (
+            f"/api/v1/gateway/miners/{self.miner_id}"
+            f"/artifacts/{self.digest}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "miner_id": self.miner_id,
+            "release_tag": self.release_tag,
+            "asset_name": self.asset_name,
+            "sha256": self.digest,
+            "digest": self.digest_value,
+            "size": self.size,
+            "artifact_path": self.artifact_path,
+        }
 
 
 MINER_SPECS: Final = (
@@ -274,7 +338,13 @@ class BaseApiInstallMiners:
         retries: int = DEFAULT_DOWNLOAD_RETRIES,
         retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
         github_token: str | None = None,
+        catalog_file: str | os.PathLike[str] | None = None,
         opener: _URL_OPENER | None = None,
+        download_source: MinerDownloadSource | str | None = None,
+        gateway_url: str | None = None,
+        node_id: str | None = None,
+        node_signing_key: str | None = None,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
@@ -295,6 +365,99 @@ class BaseApiInstallMiners:
             if github_token is not None
             else os.environ.get("GITHUB_TOKEN")
         )
+        self.environment = os.environ if environ is None else environ
+        role = self.environment.get("GOST_THREAD_ROLE", "").strip().lower()
+        explicit_source = (
+            download_source
+            if download_source is not None
+            else self.environment.get("GOST_THREAD_MINER_DOWNLOAD_SOURCE")
+        )
+        if explicit_source is None or not str(explicit_source).strip():
+            explicit_source = (
+                MinerDownloadSource.GATEWAY
+                if role == "node"
+                else (
+                    MinerDownloadSource.GITHUB
+                    if role == "gateway"
+                    else MinerDownloadSource.AUTO
+                )
+            )
+        try:
+            self.download_source = MinerDownloadSource(
+                str(explicit_source).strip().lower()
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "download_source must be one of: "
+                "auto, github, gateway"
+            ) from exc
+        selected_gateway = (
+            gateway_url
+            if gateway_url is not None
+            else self.environment.get("GOST_THREAD_GATEWAY_URL")
+        )
+        self.gateway_url = (
+            selected_gateway.strip().rstrip("/")
+            if selected_gateway is not None and selected_gateway.strip()
+            else None
+        )
+        self.node_id = (
+            node_id
+            if node_id is not None
+            else self.environment.get("GOST_THREAD_NODE_ID")
+        )
+        if self.node_id is not None:
+            self.node_id = self.node_id.strip() or None
+        self.node_signing_key = (
+            node_signing_key
+            if node_signing_key is not None
+            else self.environment.get("GOST_THREAD_NODE_SIGNING_KEY")
+        )
+        if self.node_signing_key is not None:
+            self.node_signing_key = self.node_signing_key.strip() or None
+        if self.download_source is MinerDownloadSource.AUTO:
+            if role == "node":
+                self.download_source = MinerDownloadSource.GATEWAY
+            elif role == "gateway":
+                self.download_source = MinerDownloadSource.GITHUB
+            else:
+                self.download_source = (
+                    MinerDownloadSource.GATEWAY
+                    if self.gateway_url is not None
+                    else MinerDownloadSource.GITHUB
+                )
+        if (
+            role == "node"
+            and self.download_source is MinerDownloadSource.GITHUB
+        ):
+            raise ValueError(
+                "node role must use the identity gateway for GitHub miners"
+            )
+        selected_catalog = Path(
+            catalog_file
+            if catalog_file is not None
+            else self.layout.config_dir / "miners.toml"
+        )
+        if selected_catalog.is_file():
+            try:
+                catalog = load_miner_catalog(selected_catalog)
+            except ConfigError as exc:
+                raise MinerInstallError(str(exc)) from exc
+            self._miner_specs = {
+                entry.miner_id: MinerSpec(
+                    miner_id=entry.miner_id,
+                    source=MinerSource(entry.source),
+                    install_type=MinerInstallType(entry.install_type),
+                    binary_name=entry.binary_name,
+                    github_repo=entry.github_repo or None,
+                    asset_regex=entry.asset_regex or None,
+                    download_url=entry.download_url or None,
+                )
+                for entry in catalog.miners
+            }
+        else:
+            self._miner_specs = dict(_MINER_BY_ID)
+        self.miner_ids = tuple(self._miner_specs)
         self._opener = opener
 
     @property
@@ -316,7 +479,7 @@ class BaseApiInstallMiners:
         Fixed-URL miners remain pinned even when ``update=True``.
         """
 
-        spec = get_miner_spec(miner_id)
+        spec = self._get_miner_spec(miner_id)
         path = self.get_miner_path(miner_id, require_installed=False)
         installed = self._is_executable(path)
 
@@ -357,6 +520,7 @@ class BaseApiInstallMiners:
                 asset_name=self._asset_name_from_url(url),
                 release_tag="fixed",
                 digest="",
+                download_source="fixed",
             )
             return MinerInstallResult(
                 miner_id=miner_id,
@@ -368,7 +532,7 @@ class BaseApiInstallMiners:
             )
 
         if installed and not update:
-            metadata = self._read_release_metadata(self.layout.miner_workdir(miner_id))
+            metadata = self._read_release_metadata(self._spec_workdir(spec))
             return MinerInstallResult(
                 miner_id=miner_id,
                 status=MinerInstallStatus.UNCHANGED,
@@ -378,21 +542,23 @@ class BaseApiInstallMiners:
                 message=f"{miner_id} is already installed",
             )
 
-        release = self._latest_github_release(spec)
-        selected = self._select_github_asset(
+        release, selected = self._resolve_github_asset(
             spec,
-            release,
             requested_name=asset_name,
         )
         release_tag = self._require_text(
             release.get("tag_name"),
             "GitHub release tag",
         )
-        metadata = self._read_release_metadata(self.layout.miner_workdir(miner_id))
+        metadata = self._read_release_metadata(self._spec_workdir(spec))
         if (
             installed
             and metadata.get("RELEASE_TAG") == release_tag
             and metadata.get("ASSET_NAME") == selected.name
+            and (
+                not selected.digest
+                or metadata.get("ASSET_DIGEST") == selected.digest
+            )
         ):
             return MinerInstallResult(
                 miner_id=miner_id,
@@ -412,6 +578,8 @@ class BaseApiInstallMiners:
             asset_name=selected.name,
             release_tag=release_tag,
             digest=selected.digest,
+            gateway_api=selected.gateway_api,
+            download_source=self.download_source.value,
         )
         status = (
             MinerInstallStatus.UPDATED
@@ -472,30 +640,360 @@ class BaseApiInstallMiners:
         executable. Pass ``False`` to resolve the expected path before install.
         """
 
-        spec = get_miner_spec(miner_id)
-        path = self.layout.miner_binary(miner_id, spec.binary_name)
+        spec = self._get_miner_spec(miner_id)
+        path = self._spec_binary(spec)
         if require_installed and not self._is_executable(path):
             raise MinerNotInstalledError(
                 f"Miner {miner_id!r} is not installed at {path}"
             )
         return path
 
+    def get_miner_workdir(self, miner_id: str) -> Path:
+        """Return the API-owned working directory for a registered miner."""
+
+        return self._spec_workdir(self._get_miner_spec(miner_id))
+
     def get_miner_path_info(self, miner_id: str) -> dict[str, Any]:
         """Return a JSON-serializable executable path snapshot."""
 
-        spec = get_miner_spec(miner_id)
+        spec = self._get_miner_spec(miner_id)
         path = self.get_miner_path(miner_id, require_installed=False)
-        metadata = self._read_release_metadata(self.layout.miner_workdir(miner_id))
+        metadata = self._read_release_metadata(self._spec_workdir(spec))
         return {
             "miner_id": miner_id,
             "path": str(path),
-            "workdir": str(path.parent),
+            "workdir": str(self._spec_workdir(spec)),
             "binary_name": spec.binary_name,
             "exists": path.is_file(),
             "executable": self._is_executable(path),
             "version": metadata.get("RELEASE_TAG"),
             "asset_name": metadata.get("ASSET_NAME"),
         }
+
+    def resolve_github_artifact(
+        self,
+        miner_id: str,
+        *,
+        asset_name: str | None = None,
+    ) -> MinerArtifact:
+        """Resolve and cache the latest GitHub artifact on this gateway."""
+
+        spec = self._get_miner_spec(miner_id)
+        if spec.source is not MinerSource.GITHUB:
+            raise MinerAssetError(
+                f"Miner {miner_id!r} does not use GitHub artifacts"
+            )
+        lock = self._artifact_lock(miner_id)
+        with lock:
+            release, selected = self._resolve_github_asset(
+                spec,
+                requested_name=asset_name,
+                force_github=True,
+            )
+            release_tag = self._require_text(
+                release.get("tag_name"),
+                "GitHub release tag",
+            )
+            cached_name = self._safe_filename(selected.name)
+            expected_digest = (
+                selected.digest.removeprefix("sha256:")
+                if selected.digest.startswith("sha256:")
+                else ""
+            )
+            if _SHA256_RE.fullmatch(expected_digest):
+                existing = self.layout.miner_artifact_dir(
+                    miner_id,
+                    expected_digest,
+                )
+                if existing.exists():
+                    try:
+                        cached = self._artifact_from_directory(spec, existing)
+                    except (MinerAssetError, MinerDigestError):
+                        shutil.rmtree(existing, ignore_errors=True)
+                    else:
+                        if (
+                            cached.release_tag == release_tag
+                            and cached.asset_name == cached_name
+                        ):
+                            return cached
+            artifact_parent = self.layout.artifacts_dir / miner_id
+            artifact_parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            staging = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{miner_id}.artifact.",
+                    dir=artifact_parent,
+                )
+            )
+            try:
+                downloaded = staging / self._safe_filename(selected.name)
+                self._download_file(
+                    selected.url,
+                    downloaded,
+                    label=f"{miner_id} ({selected.name})",
+                    gateway_api=selected.gateway_api,
+                )
+                self._verify_digest(downloaded, selected.digest)
+                digest = self._sha256_file(downloaded)
+                destination = self.layout.miner_artifact_dir(miner_id, digest)
+                destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                if destination.exists():
+                    try:
+                        cached = self._artifact_from_directory(
+                            spec,
+                            destination,
+                        )
+                    except (MinerAssetError, MinerDigestError):
+                        shutil.rmtree(destination, ignore_errors=True)
+                    else:
+                        if (
+                            cached.release_tag == release_tag
+                            and cached.asset_name == cached_name
+                        ):
+                            return cached
+                        shutil.rmtree(destination)
+                metadata = {
+                    "miner_id": miner_id,
+                    "release_tag": release_tag,
+                    "asset_name": cached_name,
+                    "sha256": digest,
+                    "size": downloaded.stat().st_size,
+                }
+                self._write_artifact_metadata(staging, metadata)
+                os.replace(staging, destination)
+                return MinerArtifact(
+                    miner_id=miner_id,
+                    release_tag=release_tag,
+                    asset_name=cached_name,
+                    digest=digest,
+                    path=destination / cached_name,
+                    size=metadata["size"],
+                )
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+    def get_cached_github_artifact(
+        self,
+        miner_id: str,
+        digest: str,
+    ) -> MinerArtifact:
+        """Return one already-cached, integrity-checked gateway artifact."""
+
+        spec = self._get_miner_spec(miner_id)
+        if spec.source is not MinerSource.GITHUB:
+            raise MinerAssetError(
+                f"Miner {miner_id!r} does not use GitHub artifacts"
+            )
+        normalized = digest.removeprefix("sha256:")
+        if _SHA256_RE.fullmatch(normalized) is None:
+            raise MinerAssetError(f"Invalid artifact digest: {digest!r}")
+        destination = self.layout.miner_artifact_dir(miner_id, normalized)
+        return self._artifact_from_directory(spec, destination)
+
+    def install_service(
+        self,
+        *,
+        config_dir: str | os.PathLike[str],
+        systemd_dir: str | os.PathLike[str],
+        template_file: str | os.PathLike[str] | None = None,
+        python_executable: str | os.PathLike[str] | None = None,
+        systemctl_command: str | Sequence[str] | None = None,
+        use_sudo: bool = False,
+        timeout: float = 30.0,
+    ) -> MinerServiceInstallResult:
+        """Install and enable the TOML-based Pearl miner systemd unit."""
+
+        if timeout <= 0:
+            raise ValueError("timeout must be greater than zero")
+        selected_template = Path(
+            template_file
+            if template_file is not None
+            else Path(__file__).resolve().parents[3]
+            / "systemd/pearl-miner.toml.service"
+        )
+        try:
+            content = selected_template.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise MinerInstallError(
+                f"Unable to read miner service template {selected_template}: {exc}"
+            ) from exc
+        rendered = content.replace(
+            "@PYTHON@",
+            str(python_executable or sys.executable),
+        ).replace("@CONFIG_DIR@", str(Path(config_dir).resolve(strict=False)))
+
+        unit_file = Path(systemd_dir) / "pearl-miner.service"
+        unit_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = unit_file.with_name(f".{unit_file.name}.tmp")
+        try:
+            temporary.write_text(rendered, encoding="utf-8")
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, unit_file)
+        except OSError as exc:
+            temporary.unlink(missing_ok=True)
+            raise MinerInstallError(
+                f"Unable to install miner service {unit_file}: {exc}"
+            ) from exc
+
+        if systemctl_command is None:
+            command = ("systemctl",)
+        elif isinstance(systemctl_command, str):
+            command = tuple(shlex.split(systemctl_command))
+        else:
+            command = tuple(systemctl_command)
+        prefix = ("sudo",) if use_sudo else ()
+        for arguments in (
+            (*prefix, *command, "daemon-reload"),
+            (*prefix, *command, "enable", "pearl-miner.service"),
+        ):
+            try:
+                completed = subprocess.run(
+                    arguments,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except OSError as exc:
+                raise MinerInstallError(
+                    f"Unable to run {arguments[0]}: {exc}"
+                ) from exc
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).strip()
+                raise MinerInstallError(
+                    f"systemctl {' '.join(arguments[-2:])} failed: {detail}"
+                )
+        return MinerServiceInstallResult(unit_file=unit_file, enabled=True)
+
+    def _get_miner_spec(self, miner_id: str) -> MinerSpec:
+        try:
+            return self._miner_specs[miner_id]
+        except KeyError as exc:
+            available = ", ".join(self.miner_ids)
+            raise UnknownMinerError(
+                f"Unknown miner {miner_id!r}; available miners: {available}"
+            ) from exc
+
+    def _spec_binary(self, spec: MinerSpec) -> Path:
+        return self.layout.miner_binary(spec.miner_id, spec.binary_name)
+
+    def _spec_workdir(self, spec: MinerSpec) -> Path:
+        return self.layout.miner_workdir(spec.miner_id)
+
+    def _resolve_github_asset(
+        self,
+        spec: MinerSpec,
+        *,
+        requested_name: str | None,
+        force_github: bool = False,
+    ) -> tuple[Mapping[str, Any], _SelectedAsset]:
+        if not force_github and self.download_source is MinerDownloadSource.GATEWAY:
+            return self._gateway_github_asset(
+                spec,
+                requested_name=requested_name,
+            )
+        release = self._latest_github_release(spec)
+        selected = self._select_github_asset(
+            spec,
+            release,
+            requested_name=requested_name,
+        )
+        return release, selected
+
+    def _gateway_github_asset(
+        self,
+        spec: MinerSpec,
+        *,
+        requested_name: str | None,
+    ) -> tuple[Mapping[str, Any], _SelectedAsset]:
+        gateway_url = self._required_gateway_url()
+        url = (
+            f"{gateway_url}/api/v1/gateway/miners/"
+            f"{spec.miner_id}/release"
+        )
+        if requested_name is not None:
+            url = f"{url}?{urlencode({'asset_name': requested_name})}"
+        response = self._request_bytes(
+            url,
+            github_api=False,
+            gateway_api=True,
+            label=f"gateway Release for {spec.miner_id}",
+        )
+        try:
+            payload = json.loads(response.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MinerAssetError(
+                f"Gateway returned invalid JSON for {spec.miner_id}: {exc}"
+            ) from exc
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if isinstance(payload, Mapping) and payload.get("ok") is False:
+            error = payload.get("error")
+            message = (
+                str(error.get("message"))
+                if isinstance(error, Mapping)
+                else "unknown gateway error"
+            )
+            raise MinerDownloadError(
+                f"Gateway could not resolve {spec.miner_id}: {message}"
+            )
+        if not isinstance(data, Mapping):
+            raise MinerAssetError(
+                f"Gateway Release response for {spec.miner_id} has no data"
+            )
+        release_tag = self._require_text(
+            data.get("release_tag"),
+            "gateway release tag",
+        )
+        asset_name = self._safe_filename(
+            self._require_text(data.get("asset_name"), "gateway asset name")
+        )
+        try:
+            asset_matches = re.search(
+                self._require_text(spec.asset_regex, "asset regex"),
+                asset_name,
+            )
+        except re.error as exc:
+            raise MinerAssetError(
+                f"Invalid asset regex for {spec.miner_id}: {exc}"
+            ) from exc
+        if asset_matches is None:
+            raise MinerAssetError(
+                f"Gateway returned an unexpected asset name for "
+                f"{spec.miner_id}: {asset_name}"
+            )
+        digest = self._require_text(
+            data.get("sha256"),
+            "gateway artifact SHA-256",
+        )
+        if _SHA256_RE.fullmatch(digest) is None:
+            raise MinerAssetError(
+                f"Gateway returned an invalid SHA-256 for {spec.miner_id}"
+            )
+        expected_path = (
+            f"/api/v1/gateway/miners/{spec.miner_id}/artifacts/{digest}"
+        )
+        artifact_path = self._require_text(
+            data.get("artifact_path"),
+            "gateway artifact path",
+        )
+        if artifact_path != expected_path:
+            raise MinerAssetError(
+                f"Gateway returned an unexpected artifact path for "
+                f"{spec.miner_id}"
+            )
+        return (
+            {"tag_name": release_tag},
+            _SelectedAsset(
+                name=asset_name,
+                url=f"{gateway_url}{artifact_path}",
+                digest=f"sha256:{digest}",
+                gateway_api=True,
+            ),
+        )
+
+    @staticmethod
+    def _artifact_lock(miner_id: str) -> threading.Lock:
+        with _ARTIFACT_LOCKS_GUARD:
+            return _ARTIFACT_LOCKS.setdefault(miner_id, threading.Lock())
 
     def _latest_github_release(self, spec: MinerSpec) -> Mapping[str, Any]:
         repo = self._require_text(spec.github_repo, "GitHub repository")
@@ -584,6 +1082,8 @@ class BaseApiInstallMiners:
         asset_name: str,
         release_tag: str,
         digest: str,
+        gateway_api: bool = False,
+        download_source: str = "",
     ) -> Path:
         download_dir = self.layout.miner_download_dir(spec.miner_id)
         download_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -599,6 +1099,7 @@ class BaseApiInstallMiners:
                 url,
                 downloaded,
                 label=f"{spec.miner_id} ({asset_name})",
+                gateway_api=gateway_api,
             )
             self._verify_digest(downloaded, digest)
 
@@ -609,6 +1110,7 @@ class BaseApiInstallMiners:
                     release_tag=release_tag,
                     asset_name=asset_name,
                     digest=digest,
+                    download_source=download_source,
                 )
             return self._install_archive_payload(
                 spec,
@@ -617,6 +1119,7 @@ class BaseApiInstallMiners:
                 release_tag=release_tag,
                 asset_name=asset_name,
                 digest=digest,
+                download_source=download_source,
             )
         finally:
             shutil.rmtree(work_root, ignore_errors=True)
@@ -629,10 +1132,11 @@ class BaseApiInstallMiners:
         release_tag: str,
         asset_name: str,
         digest: str,
+        download_source: str,
     ) -> Path:
-        workdir = self.layout.miner_workdir(spec.miner_id)
+        workdir = self._spec_workdir(spec)
         workdir.mkdir(parents=True, exist_ok=True, mode=0o755)
-        destination = self.layout.miner_binary(spec.miner_id, spec.binary_name)
+        destination = self._spec_binary(spec)
         staged = workdir / f".{spec.binary_name}.new.{uuid.uuid4().hex}"
         try:
             shutil.copyfile(downloaded, staged)
@@ -650,6 +1154,7 @@ class BaseApiInstallMiners:
             release_tag=release_tag,
             asset_name=asset_name,
             digest=digest,
+            download_source=download_source,
         )
         return destination
 
@@ -662,6 +1167,7 @@ class BaseApiInstallMiners:
         release_tag: str,
         asset_name: str,
         digest: str,
+        download_source: str,
     ) -> Path:
         extract_dir = work_root / "extracted"
         extract_dir.mkdir()
@@ -686,12 +1192,12 @@ class BaseApiInstallMiners:
         extracted_binary = candidates[0]
         payload_root = extracted_binary.parent
 
-        self.miners_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-        workdir = self.layout.miner_workdir(spec.miner_id)
+        workdir = self._spec_workdir(spec)
+        workdir.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
         staged_dir = Path(
             tempfile.mkdtemp(
                 prefix=f".{spec.miner_id}.new.",
-                dir=self.miners_dir,
+                dir=workdir.parent,
             )
         )
         try:
@@ -717,12 +1223,13 @@ class BaseApiInstallMiners:
                 release_tag=release_tag,
                 asset_name=asset_name,
                 digest=digest,
+                download_source=download_source,
             )
             self._activate_directory(staged_dir, workdir)
         except Exception:
             shutil.rmtree(staged_dir, ignore_errors=True)
             raise
-        return self.layout.miner_binary(spec.miner_id, spec.binary_name)
+        return self._spec_binary(spec)
 
     def _activate_directory(self, staged: Path, destination: Path) -> None:
         backup = destination.parent / (
@@ -750,11 +1257,15 @@ class BaseApiInstallMiners:
         destination: Path,
         *,
         label: str,
+        gateway_api: bool = False,
     ) -> None:
         errors: list[str] = []
         for attempt in range(1, self.retries + 1):
             try:
-                with self._open(url) as response, destination.open("wb") as output:
+                with self._open(
+                    url,
+                    gateway_api=gateway_api,
+                ) as response, destination.open("wb") as output:
                     shutil.copyfileobj(
                         response,
                         output,
@@ -778,12 +1289,17 @@ class BaseApiInstallMiners:
         url: str,
         *,
         github_api: bool,
+        gateway_api: bool = False,
         label: str,
     ) -> bytes:
         errors: list[str] = []
         for attempt in range(1, self.retries + 1):
             try:
-                with self._open(url, github_api=github_api) as response:
+                with self._open(
+                    url,
+                    github_api=github_api,
+                    gateway_api=gateway_api,
+                ) as response:
                     data = response.read()
                 if isinstance(data, bytes) and data:
                     return data
@@ -800,6 +1316,7 @@ class BaseApiInstallMiners:
         url: str,
         *,
         github_api: bool = False,
+        gateway_api: bool = False,
     ) -> Any:
         headers = {
             "User-Agent": "gost-thread",
@@ -814,9 +1331,53 @@ class BaseApiInstallMiners:
             )
             if self.github_token:
                 headers["Authorization"] = f"Bearer {self.github_token}"
+        if gateway_api:
+            gateway_url = self._required_gateway_url()
+            if not url.startswith(f"{gateway_url}/api/v1/gateway/miners/"):
+                raise MinerDownloadError(
+                    f"Refusing to sign a non-gateway artifact URL: {url}"
+                )
+            node_id, signing_key = self._gateway_credentials()
+            parsed = urlparse(url)
+            target = parsed.path
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            signed = sign_request(
+                secret=signing_key,
+                method="GET",
+                target=target,
+                body=b"",
+                node_id=node_id,
+                user_identity=f"node:{node_id}",
+            )
+            headers.update(signed.headers)
         request = Request(url, headers=headers)
         opener = self._opener or urlopen
         return opener(request, timeout=self.timeout)
+
+    def _required_gateway_url(self) -> str:
+        if not self.gateway_url:
+            raise MinerDownloadError(
+                "GOST_THREAD_GATEWAY_URL is required for gateway downloads"
+            )
+        parsed = urlparse(self.gateway_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise MinerDownloadError(
+                "GOST_THREAD_GATEWAY_URL must be an http:// or https:// URL"
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise MinerDownloadError(
+                "GOST_THREAD_GATEWAY_URL must not contain credentials"
+            )
+        return self.gateway_url
+
+    def _gateway_credentials(self) -> tuple[str, str]:
+        if not self.node_id or not self.node_signing_key:
+            raise MinerDownloadError(
+                "gateway downloads require GOST_THREAD_NODE_ID and "
+                "GOST_THREAD_NODE_SIGNING_KEY"
+            )
+        return self.node_id, self.node_signing_key
 
     def _read_release_metadata(self, workdir: Path) -> dict[str, str]:
         metadata_file = workdir / RELEASE_METADATA_FILE
@@ -840,6 +1401,82 @@ class BaseApiInstallMiners:
             result[key.strip()] = value
         return result
 
+    def _artifact_from_directory(
+        self,
+        spec: MinerSpec,
+        directory: Path,
+    ) -> MinerArtifact:
+        metadata_file = directory / ARTIFACT_METADATA_FILE
+        try:
+            raw = json.loads(metadata_file.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise MinerAssetError(
+                f"Miner artifact for {spec.miner_id} is not cached"
+            ) from exc
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MinerAssetError(
+                f"Invalid artifact metadata for {spec.miner_id}: {exc}"
+            ) from exc
+        if not isinstance(raw, Mapping):
+            raise MinerAssetError(
+                f"Artifact metadata for {spec.miner_id} is not an object"
+            )
+        if raw.get("miner_id") != spec.miner_id:
+            raise MinerAssetError(
+                f"Artifact metadata does not belong to {spec.miner_id}"
+            )
+        release_tag = self._require_text(
+            raw.get("release_tag"),
+            "cached release tag",
+        )
+        asset_name = self._safe_filename(
+            self._require_text(raw.get("asset_name"), "cached asset name")
+        )
+        digest = self._require_text(raw.get("sha256"), "cached SHA-256")
+        if _SHA256_RE.fullmatch(digest) is None:
+            raise MinerAssetError(
+                f"Cached artifact metadata for {spec.miner_id} has invalid digest"
+            )
+        artifact_path = self.layout.safe_join(directory, asset_name)
+        if not artifact_path.is_file():
+            raise MinerAssetError(
+                f"Cached artifact for {spec.miner_id} is missing"
+            )
+        actual = self._sha256_file(artifact_path)
+        if actual != digest:
+            raise MinerDigestError(
+                f"Cached artifact SHA-256 mismatch for {spec.miner_id}: "
+                f"expected {digest}, got {actual}"
+            )
+        return MinerArtifact(
+            miner_id=spec.miner_id,
+            release_tag=release_tag,
+            asset_name=asset_name,
+            digest=digest,
+            path=artifact_path,
+            size=artifact_path.stat().st_size,
+        )
+
+    @staticmethod
+    def _write_artifact_metadata(
+        directory: Path,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        metadata_file = directory / ARTIFACT_METADATA_FILE
+        staged = directory / f".{ARTIFACT_METADATA_FILE}.{uuid.uuid4().hex}"
+        try:
+            staged.write_text(
+                json.dumps(dict(metadata), sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(staged, 0o644)
+            os.replace(staged, metadata_file)
+        except OSError as exc:
+            staged.unlink(missing_ok=True)
+            raise MinerInstallError(
+                f"Unable to write artifact metadata {metadata_file}: {exc}"
+            ) from exc
+
     @staticmethod
     def _write_release_metadata(
         workdir: Path,
@@ -848,6 +1485,7 @@ class BaseApiInstallMiners:
         release_tag: str,
         asset_name: str,
         digest: str,
+        download_source: str = "",
     ) -> None:
         metadata_file = workdir / RELEASE_METADATA_FILE
         values = {
@@ -855,6 +1493,7 @@ class BaseApiInstallMiners:
             "RELEASE_TAG": release_tag,
             "ASSET_NAME": asset_name,
             "ASSET_DIGEST": digest,
+            "DOWNLOAD_SOURCE": download_source,
         }
         lines = [
             f"{key}={BaseApiInstallMiners._shell_quote(value)}\n"
@@ -875,6 +1514,19 @@ class BaseApiInstallMiners:
     def _shell_quote(value: str) -> str:
         return "'" + value.replace("'", "'\\''") + "'"
 
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        hasher = hashlib.sha256()
+        try:
+            with path.open("rb") as source:
+                for chunk in iter(lambda: source.read(DOWNLOAD_CHUNK_SIZE), b""):
+                    hasher.update(chunk)
+        except OSError as exc:
+            raise MinerDigestError(
+                f"Unable to hash downloaded asset {path}: {exc}"
+            ) from exc
+        return hasher.hexdigest()
+
     def _verify_digest(self, downloaded: Path, digest: str) -> None:
         if not digest:
             return
@@ -883,16 +1535,7 @@ class BaseApiInstallMiners:
                 f"Unsupported asset digest for {downloaded.name}: {digest}"
             )
         expected = digest.removeprefix("sha256:")
-        hasher = hashlib.sha256()
-        try:
-            with downloaded.open("rb") as source:
-                for chunk in iter(lambda: source.read(DOWNLOAD_CHUNK_SIZE), b""):
-                    hasher.update(chunk)
-        except OSError as exc:
-            raise MinerDigestError(
-                f"Unable to hash downloaded asset {downloaded}: {exc}"
-            ) from exc
-        actual = hasher.hexdigest()
+        actual = self._sha256_file(downloaded)
         if not hmac.compare_digest(actual, expected):
             raise MinerDigestError(
                 f"SHA-256 mismatch for {downloaded.name}: "
@@ -935,12 +1578,20 @@ def install_miner(
     layout: PathLayout | None = None,
     asset_name: str | None = None,
     github_token: str | None = None,
+    download_source: MinerDownloadSource | str | None = None,
+    gateway_url: str | None = None,
+    node_id: str | None = None,
+    node_signing_key: str | None = None,
 ) -> MinerInstallResult:
     """Install one miner using the user-data installation layout."""
 
     installer = BaseApiInstallMiners(
         layout=layout,
         github_token=github_token,
+        download_source=download_source,
+        gateway_url=gateway_url,
+        node_id=node_id,
+        node_signing_key=node_signing_key,
     )
     return installer.install_miner(
         miner_id,
@@ -955,12 +1606,20 @@ def install_miners(
     update: bool = False,
     layout: PathLayout | None = None,
     github_token: str | None = None,
+    download_source: MinerDownloadSource | str | None = None,
+    gateway_url: str | None = None,
+    node_id: str | None = None,
+    node_signing_key: str | None = None,
 ) -> tuple[MinerInstallResult, ...]:
     """Install or update several miners under the user-data miners directory."""
 
     installer = BaseApiInstallMiners(
         layout=layout,
         github_token=github_token,
+        download_source=download_source,
+        gateway_url=gateway_url,
+        node_id=node_id,
+        node_signing_key=node_signing_key,
     )
     return installer.install_miners(miner_ids, update=update)
 

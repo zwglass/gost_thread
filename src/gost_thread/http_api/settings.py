@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
@@ -14,6 +15,17 @@ DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 DEFAULT_HOST: Final = "127.0.0.1"
 DEFAULT_PORT: Final = 8765
 DEFAULT_API_TIMEOUT_SECONDS: Final = 60.0
+DEFAULT_CORS_ORIGINS: Final = ("*",)
+DEFAULT_OIDC_ALGORITHMS: Final = ("RS256",)
+DEFAULT_SIGNATURE_MAX_AGE_SECONDS: Final = 60.0
+
+
+class APIRole(StrEnum):
+    """Deployment role for one HTTP API process."""
+
+    STANDALONE = "standalone"
+    NODE = "node"
+    GATEWAY = "gateway"
 
 
 def _absolute_path(value: str | os.PathLike[str]) -> Path:
@@ -54,6 +66,35 @@ def _default_config_dir(
     return DEFAULT_CONFIG_DIR
 
 
+def _normalize_cors_origins(
+    origins: str | Sequence[str],
+) -> tuple[str, ...]:
+    candidates = origins.split(",") if isinstance(origins, str) else origins
+    normalized: list[str] = []
+    for candidate in candidates:
+        origin = candidate.strip().rstrip("/")
+        if origin and origin not in normalized:
+            normalized.append(origin)
+    if "*" in normalized and len(normalized) > 1:
+        raise ValueError(
+            "GOST_THREAD_CORS_ORIGINS cannot combine '*' with explicit origins"
+        )
+    return tuple(normalized)
+
+
+def _normalize_list(
+    values: str | Sequence[str],
+) -> tuple[str, ...]:
+    candidates = values.split(",") if isinstance(values, str) else values
+    return tuple(
+        dict.fromkeys(
+            candidate.strip()
+            for candidate in candidates
+            if candidate.strip()
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class APISettings:
     """Runtime settings shared by all HTTP API requests."""
@@ -66,13 +107,127 @@ class APISettings:
     systemctl_command: str | None = None
     use_sudo: bool | None = None
     api_token: str | None = None
+    cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
+    role: APIRole = APIRole.STANDALONE
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_algorithms: tuple[str, ...] = DEFAULT_OIDC_ALGORITHMS
+    oidc_roles_claim: str = "groups"
+    oidc_required_role: str | None = None
+    oidc_required_roles: tuple[str, ...] = ()
+    oidc_authorized_party: str | None = None
+    gateway_url: str | None = None
+    gateway_db: Path | None = None
+    gateway_signing_key: str | None = None
+    gateway_allowed_node_hosts: tuple[str, ...] = ()
+    gateway_allow_node_http: bool = False
+    node_id: str | None = None
+    node_signing_key: str | None = None
+    signature_max_age: float = DEFAULT_SIGNATURE_MAX_AGE_SECONDS
     timeout: float = DEFAULT_API_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if self.timeout <= 0:
             raise ValueError("timeout must be greater than zero")
+        if self.signature_max_age <= 0:
+            raise ValueError("signature_max_age must be greater than zero")
         if self.api_token is not None and not self.api_token:
             object.__setattr__(self, "api_token", None)
+        role = (
+            self.role
+            if isinstance(self.role, APIRole)
+            else APIRole(str(self.role).strip().lower())
+        )
+        object.__setattr__(self, "role", role)
+        object.__setattr__(
+            self,
+            "cors_origins",
+            _normalize_cors_origins(self.cors_origins),
+        )
+        object.__setattr__(
+            self,
+            "oidc_algorithms",
+            tuple(
+                dict.fromkeys(
+                    algorithm.upper()
+                    for algorithm in _normalize_list(
+                        self.oidc_algorithms
+                    )
+                )
+            ),
+        )
+        object.__setattr__(
+            self,
+            "gateway_allowed_node_hosts",
+            tuple(
+                host.lower()
+                for host in _normalize_list(
+                    self.gateway_allowed_node_hosts
+                )
+            ),
+        )
+        if self.oidc_issuer is not None:
+            object.__setattr__(
+                self,
+                "oidc_issuer",
+                self.oidc_issuer.strip().rstrip("/") or None,
+            )
+        if self.oidc_audience is not None:
+            object.__setattr__(
+                self,
+                "oidc_audience",
+                self.oidc_audience.strip() or None,
+            )
+        if self.oidc_jwks_url is not None:
+            object.__setattr__(
+                self,
+                "oidc_jwks_url",
+                self.oidc_jwks_url.strip() or None,
+            )
+        selected_roles_claim = self.oidc_roles_claim.strip()
+        if not selected_roles_claim:
+            raise ValueError("oidc_roles_claim must not be empty")
+        object.__setattr__(self, "oidc_roles_claim", selected_roles_claim)
+        if self.oidc_required_role is not None:
+            object.__setattr__(
+                self,
+                "oidc_required_role",
+                self.oidc_required_role.strip() or None,
+            )
+        required_roles: list[str] = []
+        if self.oidc_required_role:
+            required_roles.append(self.oidc_required_role)
+        required_roles.extend(self.oidc_required_roles)
+        object.__setattr__(
+            self,
+            "oidc_required_roles",
+            tuple(dict.fromkeys(required_roles)),
+        )
+        if self.oidc_authorized_party is not None:
+            object.__setattr__(
+                self,
+                "oidc_authorized_party",
+                self.oidc_authorized_party.strip() or None,
+            )
+        if self.gateway_url is not None:
+            object.__setattr__(
+                self,
+                "gateway_url",
+                self.gateway_url.strip().rstrip("/") or None,
+            )
+        if self.node_id is not None:
+            object.__setattr__(
+                self,
+                "node_id",
+                self.node_id.strip() or None,
+            )
+        if role is APIRole.GATEWAY and self.gateway_db is None:
+            object.__setattr__(
+                self,
+                "gateway_db",
+                self.config_dir / "gateway.sqlite3",
+            )
 
     @classmethod
     def from_environment(
@@ -86,6 +241,8 @@ class APISettings:
         scope: AppScope | str | None = None,
         systemctl_command: str | None = None,
         use_sudo: bool | None = None,
+        cors_origins: str | Sequence[str] | None = None,
+        role: APIRole | str | None = None,
         timeout: float = DEFAULT_API_TIMEOUT_SECONDS,
     ) -> APISettings:
         values = dict(os.environ if environ is None else environ)
@@ -118,6 +275,23 @@ class APISettings:
         if selected_use_sudo is None and "GOST_THREAD_USE_SUDO" in values:
             selected_use_sudo = values["GOST_THREAD_USE_SUDO"] == "1"
         token = values.get("GOST_THREAD_API_TOKEN", "").strip() or None
+        selected_cors_origins = cors_origins
+        if selected_cors_origins is None:
+            selected_cors_origins = values.get(
+                "GOST_THREAD_CORS_ORIGINS",
+                ",".join(DEFAULT_CORS_ORIGINS),
+            )
+        selected_role = role or values.get(
+            "GOST_THREAD_ROLE",
+            APIRole.STANDALONE,
+        )
+        selected_gateway_db = values.get("GOST_THREAD_GATEWAY_DB")
+        selected_max_age = float(
+            values.get(
+                "GOST_THREAD_SIGNATURE_MAX_AGE",
+                DEFAULT_SIGNATURE_MAX_AGE_SECONDS,
+            )
+        )
 
         return cls(
             config_dir=selected_config,
@@ -136,6 +310,51 @@ class APISettings:
             systemctl_command=selected_systemctl,
             use_sudo=selected_use_sudo,
             api_token=token,
+            cors_origins=_normalize_cors_origins(selected_cors_origins),
+            role=APIRole(str(selected_role).strip().lower()),
+            oidc_issuer=values.get("GOST_THREAD_OIDC_ISSUER"),
+            oidc_audience=values.get("GOST_THREAD_OIDC_AUDIENCE"),
+            oidc_jwks_url=values.get("GOST_THREAD_OIDC_JWKS_URL"),
+            oidc_algorithms=_normalize_list(
+                values.get(
+                    "GOST_THREAD_OIDC_ALGORITHMS",
+                    ",".join(DEFAULT_OIDC_ALGORITHMS),
+                )
+            ),
+            oidc_roles_claim=values.get(
+                "GOST_THREAD_OIDC_ROLES_CLAIM",
+                "groups",
+            ),
+            oidc_required_role=values.get(
+                "GOST_THREAD_OIDC_REQUIRED_ROLE"
+            ),
+            oidc_required_roles=_normalize_list(
+                values.get("GOST_THREAD_OIDC_REQUIRED_ROLES", "")
+            ),
+            oidc_authorized_party=values.get(
+                "GOST_THREAD_OIDC_AUTHORIZED_PARTY"
+            ),
+            gateway_url=values.get("GOST_THREAD_GATEWAY_URL"),
+            gateway_db=(
+                _absolute_path(selected_gateway_db)
+                if selected_gateway_db
+                else None
+            ),
+            gateway_signing_key=values.get(
+                "GOST_THREAD_GATEWAY_SIGNING_KEY"
+            ),
+            gateway_allowed_node_hosts=_normalize_list(
+                values.get(
+                    "GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS",
+                    "",
+                )
+            ),
+            gateway_allow_node_http=(
+                values.get("GOST_THREAD_GATEWAY_ALLOW_NODE_HTTP") == "1"
+            ),
+            node_id=values.get("GOST_THREAD_NODE_ID"),
+            node_signing_key=values.get("GOST_THREAD_NODE_SIGNING_KEY"),
+            signature_max_age=selected_max_age,
             timeout=timeout,
         )
 

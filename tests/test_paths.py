@@ -81,6 +81,10 @@ class PathLayoutTests(unittest.TestCase):
                 root / "cache/miners/downloads",
             )
             self.assertEqual(
+                layout.directory(DirectoryKind.ARTIFACTS),
+                root / "cache/miners/artifacts",
+            )
+            self.assertEqual(
                 layout.directory(DirectoryKind.LOCKS),
                 root / "state/locks",
             )
@@ -169,10 +173,17 @@ class PathLayoutTests(unittest.TestCase):
                 layout.miner_download_dir("onezerominer"),
                 layout.downloads_dir / "onezerominer",
             )
+            digest = "a" * 64
+            self.assertEqual(
+                layout.miner_artifact_dir("onezerominer", digest),
+                layout.artifacts_dir / "onezerominer" / "aa" / digest,
+            )
             with self.assertRaises(PathLayoutError):
                 layout.miner_workdir("../escape")
             with self.assertRaises(PathLayoutError):
                 layout.miner_binary("onezerominer", "../binary")
+            with self.assertRaises(PathLayoutError):
+                layout.miner_artifact_dir("onezerominer", "../escape")
 
     def test_ensure_directories_creates_the_managed_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

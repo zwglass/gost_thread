@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +14,6 @@ from typing import Any, Sequence
 
 from gost_thread.base_apis.baseapi_install_gost import (
     BaseApiInstallGost,
-    GostBinConfigError,
     GostBinNotExecutableError,
     GostInstallStatus,
     GostRole,
@@ -23,6 +24,8 @@ from gost_thread.base_apis.baseapi_status import (
     GOST_CLIENT_SERVICE,
     GOST_SERVER_SERVICE,
 )
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class BaseApiInstallGostTests(unittest.TestCase):
@@ -41,7 +44,7 @@ class BaseApiInstallGostTests(unittest.TestCase):
         self.gost_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         self.gost_bin.chmod(0o755)
 
-        for name in ("server.env", "client.env", "profiles.env"):
+        for name in ("server.env", "client.env"):
             (self.template_dir / name).write_text(
                 f"GOST_BIN='{self.gost_bin}'\n",
                 encoding="utf-8",
@@ -83,68 +86,55 @@ class BaseApiInstallGostTests(unittest.TestCase):
             "systemctl_available": lambda: True,
             "environ": {},
             "require_root": False,
+            "gost_bin": self.gost_bin,
         }
         values.update(overrides)
         return BaseApiInstallGost(**values)
 
-    def test_get_gost_bin_path_uses_installed_configs_and_normalizes_quotes(
+    def test_get_gost_bin_path_uses_explicit_api_path(
         self,
     ) -> None:
-        self.config_dir.mkdir()
-        (self.config_dir / "server.env").write_text(
-            f"GOST_BIN=\"'{self.gost_bin}'\"\n",
-            encoding="utf-8",
-        )
-        (self.config_dir / "client.env").write_text(
-            f"GOST_BIN='{self.gost_bin}'\n",
-            encoding="utf-8",
-        )
-
         path = get_gost_bin_path(
             config_dir=self.config_dir,
             project_dir=self.project_dir,
             template_dir=self.template_dir,
             environ={},
+            gost_bin=self.gost_bin,
         )
         info = get_gost_bin_path_info(
             config_dir=self.config_dir,
             project_dir=self.project_dir,
             template_dir=self.template_dir,
             environ={},
+            gost_bin=self.gost_bin,
         )
 
         self.assertEqual(path, self.gost_bin)
         self.assertEqual(info["path"], str(self.gost_bin))
         self.assertTrue(info["executable"])
-        self.assertTrue(info["consistent"])
-        self.assertEqual(
-            info["server_config_file"],
-            str(self.config_dir / "server.env"),
-        )
+        self.assertEqual(info["source"], "explicit-api")
         json.dumps(info)
 
-    def test_get_gost_bin_path_falls_back_to_project_templates(self) -> None:
-        path = self.installer().get_gost_bin_path()
+    def test_get_gost_bin_path_discovers_from_api_search_path(self) -> None:
+        path = self.installer(
+            gost_bin=None,
+            environ={"PATH": str(self.gost_bin.parent)},
+        ).get_gost_bin_path()
 
         self.assertEqual(path, self.gost_bin)
-        self.assertEqual(
-            self.installer().effective_config_file("server.env"),
-            self.template_dir / "server.env",
-        )
 
-    def test_mismatched_gost_bin_paths_are_rejected(self) -> None:
+    def test_legacy_env_bin_paths_do_not_override_api_path(self) -> None:
         self.config_dir.mkdir()
         (self.config_dir / "server.env").write_text(
-            f"GOST_BIN={self.gost_bin}\n",
+            "GOST_BIN=/missing/server-gost\n",
             encoding="utf-8",
         )
         (self.config_dir / "client.env").write_text(
-            "GOST_BIN=/opt/another/gost\n",
+            "GOST_BIN=/missing/client-gost\n",
             encoding="utf-8",
         )
 
-        with self.assertRaisesRegex(GostBinConfigError, "must be the same"):
-            self.installer().get_gost_bin_path()
+        self.assertEqual(self.installer().get_gost_bin_path(), self.gost_bin)
 
     def test_non_executable_gost_bin_is_rejected(self) -> None:
         self.gost_bin.chmod(0o644)
@@ -169,10 +159,7 @@ class BaseApiInstallGostTests(unittest.TestCase):
         self.assertEqual(preserved, (server,))
         self.assertEqual(
             installed,
-            (
-                self.config_dir / "client.env",
-                self.config_dir / "profiles.env",
-            ),
+            (self.config_dir / "client.env",),
         )
         if os.name == "posix":
             self.assertEqual(server.stat().st_mode & 0o777, 0o644)
@@ -224,6 +211,49 @@ class BaseApiInstallGostTests(unittest.TestCase):
         self.assertEqual(result.role, GostRole.BOTH)
         self.assertFalse(self.systemd_dir.exists())
         self.assertEqual(self.commands, [])
+
+    def test_toml_templates_install_config_catalog_and_python_units(self) -> None:
+        source = PROJECT_ROOT / "configs"
+        config_text = (source / "config.example.toml").read_text(
+            encoding="utf-8"
+        )
+        (self.template_dir / "config.example.toml").write_text(
+            config_text,
+            encoding="utf-8",
+        )
+        shutil.copyfile(
+            source / "miners.example.toml",
+            self.template_dir / "miners.example.toml",
+        )
+        for name in (
+            "gost-server.toml.service",
+            "gost-client.toml.service",
+        ):
+            shutil.copyfile(
+                PROJECT_ROOT / "systemd" / name,
+                self.systemd_template_dir / name,
+            )
+
+        result = self.installer(role=GostRole.BOTH).install()
+
+        self.assertEqual(result.status, GostInstallStatus.INSTALLED)
+        self.assertTrue((self.config_dir / "config.toml").is_file())
+        self.assertTrue((self.config_dir / "miners.toml").is_file())
+        client_unit = (
+            self.systemd_dir / "gost-client.service"
+        ).read_text(encoding="utf-8")
+        self.assertIn(sys.executable, client_unit)
+        self.assertIn("services exec gost-client", client_unit)
+        self.assertNotIn("EnvironmentFile=", client_unit)
+        if os.name == "posix":
+            self.assertEqual(
+                (self.config_dir / "config.toml").stat().st_mode & 0o777,
+                0o600,
+            )
+            self.assertEqual(
+                (self.config_dir / "miners.toml").stat().st_mode & 0o777,
+                0o644,
+            )
 
 
 if __name__ == "__main__":

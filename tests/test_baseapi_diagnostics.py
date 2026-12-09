@@ -12,6 +12,8 @@ from gost_thread.base_apis.baseapi_diagnostics import (
     get_miner_journal_result,
     get_nvidia_smi_result,
 )
+from gost_thread.base_utils.journalctl_log import JournalctlLog
+from gost_thread.base_utils.nvidia_gpu_status import NvidiaGPUStatus
 
 
 class BaseApiDiagnosticsTests(unittest.TestCase):
@@ -163,6 +165,50 @@ class BaseApiDiagnosticsTests(unittest.TestCase):
             get_nvidia_smi_result("")
         with self.assertRaises(ValueError):
             get_nvidia_smi_result(timeout=0)
+
+    def test_gpu_utility_returns_parsed_status_data(self) -> None:
+        def runner(
+            arguments: object,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)  # type: ignore[arg-type]
+            if argv[1].startswith("--query-compute-apps"):
+                output = "GPU-123, 456, python, 1024\n"
+            else:
+                output = (
+                    "0, RTX 4090, 98, 75, 24564, 18432, 6132, "
+                    "65, 420.5, 450, 70\n"
+                )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        result = NvidiaGPUStatus(command_runner=runner).get_info()
+
+        self.assertEqual(result.gpus[0].name, "RTX 4090")
+        self.assertEqual(result.gpus[0].memory_used, 18432)
+        self.assertEqual(result.processes[0].pid, 456)
+
+    def test_journal_utility_returns_structured_lines(self) -> None:
+        def runner(
+            arguments: object,
+            **_kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "first line\nsecond line\n",
+                "",
+            )
+
+        result = JournalctlLog(command_runner=runner).get_info(
+            unit="pearl-miner.service",
+            lines=2,
+        )
+
+        self.assertEqual(result.unit, "pearl-miner.service")
+        self.assertEqual(result.requested_lines, 2)
+        self.assertEqual(result.lines, ["first line", "second line"])
+        self.assertEqual(result.output, "first line\nsecond line\n")
 
 
 if __name__ == "__main__":

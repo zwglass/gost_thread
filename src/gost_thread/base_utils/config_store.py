@@ -36,9 +36,22 @@ class ConfigParseError(ConfigStoreError):
 class ConfigStore:
     """Read, back up, and atomically write one explicitly located TOML file."""
 
-    def __init__(self, *, config_file: Path, backup_dir: Path) -> None:
+    def __init__(
+        self,
+        *,
+        config_file: Path,
+        backup_dir: Path,
+        file_mode: int = CONFIG_FILE_MODE,
+    ) -> None:
+        if (
+            isinstance(file_mode, bool)
+            or not isinstance(file_mode, int)
+            or not 0 <= file_mode <= 0o777
+        ):
+            raise ValueError("file_mode must be an integer from 0o000 to 0o777")
         self.config_file = Path(config_file)
         self.backup_dir = Path(backup_dir)
+        self.file_mode = file_mode
 
     def exists(self) -> bool:
         """Return whether the configured file exists."""
@@ -97,7 +110,7 @@ class ConfigStore:
                 temporary.write(serialized)
                 temporary.flush()
                 os.fsync(temporary.fileno())
-                os.fchmod(temporary.fileno(), CONFIG_FILE_MODE)
+                os.fchmod(temporary.fileno(), self.file_mode)
             os.replace(temporary_path, destination)
             self._fsync_directory(destination.parent)
         except OSError as exc:

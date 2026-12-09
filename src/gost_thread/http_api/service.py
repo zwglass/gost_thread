@@ -13,8 +13,9 @@ from gost_thread.base_apis.baseapi_diagnostics import (
 )
 from gost_thread.base_apis.baseapi_install_gost import install_gost
 from gost_thread.base_apis.baseapi_install_miners import (
-    MINER_IDS,
     BaseApiInstallMiners,
+    MinerArtifact,
+    MinerDownloadSource,
     MinerInstallResult,
 )
 from gost_thread.base_apis.baseapi_manage_services import (
@@ -134,10 +135,29 @@ class HTTPAPIService:
         )
         return _profile_result_data(result)
 
-    def _miner_installer(self) -> BaseApiInstallMiners:
+    def _miner_installer(
+        self,
+        *,
+        download_source: MinerDownloadSource | str | None = None,
+    ) -> BaseApiInstallMiners:
+        if download_source is None:
+            download_source = (
+                MinerDownloadSource.GATEWAY
+                if self.settings.role.value == "node"
+                else (
+                    MinerDownloadSource.GITHUB
+                    if self.settings.role.value == "gateway"
+                    else MinerDownloadSource.AUTO
+                )
+            )
         return BaseApiInstallMiners(
             layout=self.settings.miner_layout(self.environment),
             timeout=self.settings.timeout,
+            download_source=download_source,
+            gateway_url=self.settings.gateway_url,
+            node_id=self.settings.node_id,
+            node_signing_key=self.settings.node_signing_key,
+            environ=self.environment,
         )
 
     def miner_status(
@@ -145,7 +165,7 @@ class HTTPAPIService:
         miner_ids: Sequence[str] | None,
     ) -> dict[str, Any]:
         installer = self._miner_installer()
-        selected = MINER_IDS if miner_ids is None else tuple(miner_ids)
+        selected = installer.miner_ids if miner_ids is None else tuple(miner_ids)
         return {
             "miners_dir": str(installer.miners_dir),
             "miners": [
@@ -165,6 +185,28 @@ class HTTPAPIService:
             update=update,
         )
 
+    def resolve_miner_artifact(
+        self,
+        miner_id: str,
+        *,
+        asset_name: str | None = None,
+    ) -> MinerArtifact:
+        return self._miner_installer(
+            download_source=MinerDownloadSource.GITHUB,
+        ).resolve_github_artifact(
+            miner_id,
+            asset_name=asset_name,
+        )
+
+    def get_miner_artifact(
+        self,
+        miner_id: str,
+        digest: str,
+    ) -> MinerArtifact:
+        return self._miner_installer(
+            download_source=MinerDownloadSource.GITHUB,
+        ).get_cached_github_artifact(miner_id, digest)
+
     def start_miner(
         self,
         *,
@@ -178,7 +220,7 @@ class HTTPAPIService:
             miner_args=miner_args,
             systemctl_command=self.settings.systemctl_command,
             use_sudo=self.settings.use_sudo,
-            miner_env_file=self.settings.config_dir / "miner.env",
+            runtime_file=self.settings.config_dir / "runtime.toml",
             config_dir=self.settings.config_dir,
             timeout=min(self.settings.timeout, 30.0),
         )
@@ -204,7 +246,7 @@ class HTTPAPIService:
             miner_args=miner_args,
             systemctl_command=self.settings.systemctl_command,
             use_sudo=self.settings.use_sudo,
-            miner_env_file=self.settings.config_dir / "miner.env",
+            runtime_file=self.settings.config_dir / "runtime.toml",
             config_dir=self.settings.config_dir,
             timeout=min(self.settings.timeout, 30.0),
         )

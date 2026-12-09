@@ -14,14 +14,14 @@
 | 入口 | 当前职责 | 迁移目标 |
 | --- | --- | --- |
 | `gost-thread` | Bash 实现的 profile 管理 CLI | Python CLI，迁移完成后替换 |
-| `install.sh` | 下载项目、交互录入配置、安装服务 | Python `install` 子命令和轻量引导脚本 |
+| `install.sh` | 已删除 | Python CLI 直接安装和管理 |
 | `scripts/install_gost.sh` | 安装 GOST 配置和 systemd 服务 | Python `services install` |
-| `scripts/install_pearl_miners.sh` | 查询 GitHub Release、下载、校验、安装矿工 | Python `miners install/update` |
+| `scripts/install_pearl_miners.sh` | 已删除 | `BaseApiInstallMiners` 和 Python `miners install/update` |
 | `scripts/switch_profile.sh` | 校验 profile 并生成运行时配置 | Python `profiles use` |
-| `scripts/run_pearl_miners_direct.sh` | 前台运行 GOST 和矿工 | Python `run direct` |
+| `scripts/run_pearl_miners_direct.sh` | 已删除 | `BaseApiRunDirect` 和 Python `run direct` |
 | `scripts/start_*.sh`、`scripts/stop_*.sh` | systemd 服务控制 | Python `services start/stop/status` |
 | `scripts/uninstall.sh` | 删除服务和配置 | Python `uninstall`，默认要求明确确认 |
-| `configs/*.env` | 服务、profile、矿工和运行时配置 | TOML 配置，保留旧格式导入器 |
+| `configs/*.env` | 旧兼容文件 | TOML 是唯一 Python 配置格式，不再读取 env 回退 |
 
 当前版本已经具备 `pyproject.toml`、`.python-version`、`uv.lock` 和
 `platformdirs` 依赖，但 Python 入口仍只是占位实现。正式迁移前应先完成配置模型
@@ -324,10 +324,6 @@ schema_version = 1
 [app]
 role = "client"
 
-[paths]
-# 留空时由 PathLayout/platformdirs 推导。
-miners_dir = ""
-
 [network]
 github_api = "https://api.github.com"
 timeout_seconds = 30
@@ -338,7 +334,6 @@ verify_sha256 = true
 restart_active_service = true
 
 [gost.server]
-bin = "/usr/local/bin/gost"
 user = "gostuser"
 password = "change-me"
 listen = "relay+tls://gostuser:change-me@0.0.0.0:8443"
@@ -388,6 +383,13 @@ binary_name = "lpminer"
 ```
 
 具体 schema 在实现前应固化为数据类，未知字段和未知矿工 ID 必须报错，而不是忽略。
+用户配置不得包含 `bin`、`binary`、`workdir`、`ld_library_path` 或
+`miners_dir`。这些值由 `BaseApiInstallGost`、`BaseApiInstallMiners` 和
+`PathLayout` 统一解析。
+
+`config.toml` 的用户可编辑字段仅包括 `[profile_defaults]` 和代码定义
+profile 的 `target_host`/`target_port`。默认矿工、支持组合、矿工专用端点和
+argv 由 `base_apis/baseapi_profiles.py` 提供。
 
 ### 6.3 配置行为
 
@@ -451,7 +453,7 @@ result = migrate_user_config(
 | --- | --- |
 | `server.env` | `[gost.server]` |
 | `client.env` | `[gost.client]` |
-| `profiles.env` | `[profiles.*]` 和 `[gpus.*]` |
+| `profiles.env` | `[profile_defaults]`、代码定义 profile 的目标地址和 `[gpus.*]` |
 | `miners.env` | `miners.toml` |
 | `miner.env` | `<state_dir>/runtime.toml` |
 | `PEARL_MINERS_DIR` | `PathLayout.miners_dir` |
@@ -513,16 +515,21 @@ uv run gost-thread run direct --pool luckypool --miner srbminer
 GitHub API 使用 `/releases/latest`，只选择 `prerelease=false` 的稳定 Release。
 支持可选 `GITHUB_TOKEN`，但 token 不得进入命令行、日志、异常文本或元数据。
 
+多节点部署时，`gateway` 角色是唯一 GitHub 出口。网关按 SHA-256 缓存制品，
+节点使用已注册的 `GOST_THREAD_NODE_ID` 和 `GOST_THREAD_NODE_SIGNING_KEY`
+请求 Release 清单及制品，不直连 GitHub。IP 地址只作为网络信息，不用于替代
+机器签名。
+
 ### 8.2 更新规则
 
 1. 未传 `update` 时，已安装矿工保持不变。
 2. `fixed` 来源只在缺失时安装，更新时保持现有版本。
 3. `manual` 来源永不自动下载。
-4. `github` 来源查询最新稳定 Release。
+4. `github` 来源查询最新稳定 Release；`node` 角色通过身份验证网关查询。
 5. 资产名必须与每个矿工的 `asset_regex` 精确匹配。
 6. 多个资产匹配时只允许交互选择；非交互模式直接失败并要求收窄 regex。
 7. 上游提供 digest 时必须验证 SHA-256；未提供时明确警告，并记录本地计算值。
-8. Release tag 和资产名都未变化时跳过下载。
+8. Release tag、资产名和 SHA-256 都未变化时跳过下载。
 9. 已安装但没有版本元数据的旧版本，可在显式 `update` 时替换并记录原因。
 10. 更新当前活动矿工后，仅在服务原本 active 时重启。
 

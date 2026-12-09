@@ -1,9 +1,9 @@
 """Install GOST runtime configuration and systemd services.
 
-This is the Python equivalent of ``scripts/install_gost.sh``.  It validates
-the effective ``GOST_BIN`` in both server and client configs, preserves
-existing installed configs, and optionally installs and enables the GOST
-systemd units.
+This is the Python equivalent of ``scripts/install_gost.sh``. It resolves the
+GOST executable through an explicit API argument, ``PATH``, or the default
+system location, preserves existing installed configs, and optionally installs
+and enables the GOST systemd units.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,12 +31,17 @@ DEFAULT_SYSTEMD_DIR: Final = Path("/etc/systemd/system")
 DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 DEFAULT_CONFIG_DIRECTORY_MODE: Final = 0o755
 DEFAULT_CONFIG_FILE_MODE: Final = 0o644
+DEFAULT_GOST_BIN: Final = Path("/usr/local/bin/gost")
 
-CONFIG_FILE_NAMES: Final = ("server.env", "client.env", "profiles.env")
+CONFIG_FILE_NAMES: Final = ("server.env", "client.env")
 GOST_SERVICE_NAMES: Final = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
 _SERVICE_FILE_NAMES: Final = {
     GOST_SERVER_SERVICE: "gost-server.service",
     GOST_CLIENT_SERVICE: "gost-client.service",
+}
+_TOML_SERVICE_FILE_NAMES: Final = {
+    GOST_SERVER_SERVICE: "gost-server.toml.service",
+    GOST_CLIENT_SERVICE: "gost-client.toml.service",
 }
 
 SystemctlAvailability = Callable[[], bool]
@@ -50,7 +56,7 @@ class GostConfigError(GostInstallError):
 
 
 class GostBinConfigError(GostConfigError):
-    """Raised when ``GOST_BIN`` is missing or inconsistent."""
+    """Raised when the API cannot resolve a valid GOST executable."""
 
 
 class GostBinNotExecutableError(GostBinConfigError, FileNotFoundError):
@@ -189,30 +195,6 @@ def _default_systemctl_available(command: Sequence[str]) -> bool:
     return shutil.which(command[0]) is not None
 
 
-def _read_env_value(path: Path, key: str) -> str:
-    try:
-        content = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise GostConfigError(f"Config file not found: {path}") from exc
-    except OSError as exc:
-        raise GostConfigError(
-            f"Unable to read config file {path}: {exc}"
-        ) from exc
-
-    value: str | None = None
-    prefix = f"{key}="
-    for line in content.splitlines():
-        if line.startswith(prefix):
-            value = line[len(prefix) :]
-
-    if value is None:
-        raise GostBinConfigError(f"Missing {key} in {path}")
-
-    # Match systemd EnvironmentFile/legacy installer handling for values such
-    # as GOST_BIN="'/usr/local/bin/gost'" produced by older setup scripts.
-    return value.replace("\\", "").replace("'", "").replace('"', "")
-
-
 def _install_bytes(
     source: Path,
     destination: Path,
@@ -256,6 +238,22 @@ def _install_bytes(
         ) from exc
 
 
+def _install_text(content: str, destination: Path, *, mode: int) -> None:
+    descriptor, temporary_source = tempfile.mkstemp(
+        prefix="gost-thread-unit-",
+        suffix=".tmp",
+    )
+    source = Path(temporary_source)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _install_bytes(source, destination, mode=mode)
+    finally:
+        source.unlink(missing_ok=True)
+
+
 def _fsync_directory(path: Path) -> None:
     if not hasattr(os, "O_DIRECTORY"):
         return
@@ -290,6 +288,7 @@ class BaseApiInstallGost:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         environ: Mapping[str, str] | None = None,
         require_root: bool = True,
+        gost_bin: str | os.PathLike[str] | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
@@ -313,6 +312,18 @@ class BaseApiInstallGost:
             if template_dir is not None
             else selected_project_dir / "configs"
         )
+        self.toml_config_file = self.config_dir / "config.toml"
+        self.toml_template_file = (
+            self.template_dir / "config.toml"
+            if (self.template_dir / "config.toml").is_file()
+            else self.template_dir / "config.example.toml"
+        )
+        self.toml_miners_file = self.config_dir / "miners.toml"
+        self.toml_miners_template_file = (
+            self.template_dir / "miners.toml"
+            if (self.template_dir / "miners.toml").is_file()
+            else self.template_dir / "miners.example.toml"
+        )
         self.systemd_dir = Path(
             systemd_dir
             if systemd_dir is not None
@@ -334,6 +345,7 @@ class BaseApiInstallGost:
         )
         self.timeout = timeout
         self.require_root = require_root
+        self.gost_bin = Path(gost_bin) if gost_bin is not None else None
         self.environment = environment
         self._command_runner = command_runner or _default_command_runner
         self._systemctl_available = systemctl_available or (
@@ -366,64 +378,39 @@ class BaseApiInstallGost:
     ) -> Path:
         """Return the common executable ``GOST_BIN`` path.
 
-        Both effective server and client configs must define the same path.
-        Set ``require_executable=False`` to inspect the configured path before
-        installing the binary.
+        The path is owned by this API. Set ``require_executable=False`` to
+        inspect the resolved path before installing the binary.
         """
 
-        server_file = self.effective_config_file("server.env")
-        client_file = self.effective_config_file("client.env")
-        server_value = _read_env_value(server_file, "GOST_BIN")
-        client_value = _read_env_value(client_file, "GOST_BIN")
-
-        if not server_value or not client_value:
-            raise GostBinConfigError(
-                "GOST_BIN is required in: "
-                f"{server_file}, {client_file}"
-            )
-        if server_value != client_value:
-            raise GostBinConfigError(
-                "GOST_BIN must be the same in the effective server and "
-                f"client configs: {server_file}={server_value!r}, "
-                f"{client_file}={client_value!r}"
-            )
-
-        path = Path(server_value)
+        path, _source = self._resolve_gost_bin()
         if not path.is_absolute():
             raise GostBinConfigError(
-                f"GOST_BIN must be an absolute path: {server_value!r}"
+                f"resolved gost executable must be absolute: {path}"
             )
         if require_executable and (
             not path.is_file() or not os.access(path, os.X_OK)
         ):
             raise GostBinNotExecutableError(
                 "gost is not installed or is not executable at "
-                f"{path}. Install gost first and update GOST_BIN in "
-                f"{server_file} and {client_file}."
+                f"{path}. Install gost first or pass an explicit API "
+                "gost_bin path."
             )
         return path
 
     def get_gost_bin_path_info(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of the effective GOST binary."""
 
-        server_file = self.effective_config_file("server.env")
-        client_file = self.effective_config_file("client.env")
-        server_value = _read_env_value(server_file, "GOST_BIN")
-        client_value = _read_env_value(client_file, "GOST_BIN")
         path = self.get_gost_bin_path(require_executable=False)
+        _resolved, source = self._resolve_gost_bin()
         return {
             "path": str(path),
             "exists": path.is_file(),
             "executable": path.is_file() and os.access(path, os.X_OK),
-            "server_config_file": str(server_file),
-            "client_config_file": str(client_file),
-            "server_value": server_value,
-            "client_value": client_value,
-            "consistent": server_value == client_value,
+            "source": source,
         }
 
     def check_gost_installed(self) -> Path:
-        """Validate config consistency and return the installed binary path."""
+        """Resolve the API-owned GOST executable and require it to be runnable."""
 
         return self.get_gost_bin_path(require_executable=True)
 
@@ -437,6 +424,31 @@ class BaseApiInstallGost:
             mode=DEFAULT_CONFIG_DIRECTORY_MODE,
             exist_ok=True,
         )
+        if (
+            self.toml_config_file.is_file()
+            or self.toml_template_file.is_file()
+        ):
+            installed: list[Path] = []
+            preserved: list[Path] = []
+            for source, destination, mode in (
+                (
+                    self.toml_template_file,
+                    self.toml_config_file,
+                    0o600,
+                ),
+                (
+                    self.toml_miners_template_file,
+                    self.toml_miners_file,
+                    0o644,
+                ),
+            ):
+                if destination.is_file():
+                    preserved.append(destination)
+                elif source.is_file():
+                    _install_bytes(source, destination, mode=mode)
+                    installed.append(destination)
+            return tuple(installed), tuple(preserved)
+
         installed: list[Path] = []
         preserved: list[Path] = []
 
@@ -455,6 +467,18 @@ class BaseApiInstallGost:
             installed.append(destination)
 
         return tuple(installed), tuple(preserved)
+
+    def _resolve_gost_bin(self) -> tuple[Path, str]:
+        if self.gost_bin is not None:
+            return self.gost_bin, "explicit-api"
+        search_path = self.environment.get(
+            "PATH",
+            os.environ.get("PATH", ""),
+        )
+        discovered = shutil.which("gost", path=search_path)
+        if discovered:
+            return Path(discovered), "PATH"
+        return DEFAULT_GOST_BIN, "default"
 
     def install(
         self,
@@ -531,12 +555,40 @@ class BaseApiInstallGost:
             exist_ok=True,
         )
         for service in GOST_SERVICE_NAMES:
-            name = _SERVICE_FILE_NAMES[service]
-            _install_bytes(
-                self.systemd_template_dir / name,
-                self.systemd_dir / name,
-                mode=DEFAULT_CONFIG_FILE_MODE,
-            )
+            if self._uses_toml_config():
+                name = _TOML_SERVICE_FILE_NAMES[service]
+                source = self.systemd_template_dir / name
+                try:
+                    content = source.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise GostSystemdError(
+                        f"Unable to read systemd template {source}: {exc}"
+                    ) from exc
+                content = content.replace(
+                    "@PYTHON@",
+                    sys.executable,
+                ).replace(
+                    "@CONFIG_DIR@",
+                    str(self.config_dir),
+                )
+                _install_text(
+                    content,
+                    self.systemd_dir / service,
+                    mode=DEFAULT_CONFIG_FILE_MODE,
+                )
+            else:
+                name = _SERVICE_FILE_NAMES[service]
+                _install_bytes(
+                    self.systemd_template_dir / name,
+                    self.systemd_dir / name,
+                    mode=DEFAULT_CONFIG_FILE_MODE,
+                )
+
+    def _uses_toml_config(self) -> bool:
+        return (
+            self.toml_config_file.is_file()
+            or self.toml_template_file.is_file()
+        )
 
     def _run_systemctl(
         self,
@@ -631,6 +683,7 @@ def install_gost(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     environ: Mapping[str, str] | None = None,
     require_root: bool = True,
+    gost_bin: str | os.PathLike[str] | None = None,
 ) -> GostInstallResult:
     """Install GOST configs and services through the native Python API."""
 
@@ -647,6 +700,7 @@ def install_gost(
         timeout=timeout,
         environ=environ,
         require_root=require_root,
+        gost_bin=gost_bin,
     )
     return installer.install(no_systemd=no_systemd)
 
@@ -658,6 +712,7 @@ def get_gost_bin_path(
     template_dir: str | os.PathLike[str] | None = None,
     require_executable: bool = True,
     environ: Mapping[str, str] | None = None,
+    gost_bin: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Return the common ``GOST_BIN`` path from effective configs."""
 
@@ -666,6 +721,7 @@ def get_gost_bin_path(
         project_dir=project_dir,
         template_dir=template_dir,
         environ=environ,
+        gost_bin=gost_bin,
     )
     return installer.get_gost_bin_path(
         require_executable=require_executable,
@@ -678,6 +734,7 @@ def get_gost_bin_path_info(
     project_dir: str | os.PathLike[str] | None = None,
     template_dir: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
+    gost_bin: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Return the effective ``GOST_BIN`` path and its config sources."""
 
@@ -686,6 +743,7 @@ def get_gost_bin_path_info(
         project_dir=project_dir,
         template_dir=template_dir,
         environ=environ,
+        gost_bin=gost_bin,
     )
     return installer.get_gost_bin_path_info()
 

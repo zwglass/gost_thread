@@ -86,6 +86,28 @@ class ServiceActionName(StrEnum):
     RESTART = "restart"
 
 
+class EnrollmentCodeRequest(BaseModel):
+    """Lifetime of a one-time node enrollment code."""
+
+    lifetime_seconds: int = Field(default=600, ge=60, le=3600)
+
+
+class NodeEnrollmentRequest(BaseModel):
+    """Claim a gateway node with a short-lived enrollment code."""
+
+    code: str = Field(min_length=16, max_length=256)
+    name: str = Field(min_length=1, max_length=128)
+    endpoint: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("code", "name", "endpoint")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("value must not be empty")
+        return stripped
+
+
 class ApiError(BaseModel):
     type: str
     message: str

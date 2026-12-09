@@ -25,9 +25,9 @@ from gost_thread.base_apis.baseapi_status import (
     ServiceStatus,
     query_service_status,
 )
+from gost_thread.config import ConfigError, load_runtime_state
 
 DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
-DEFAULT_MINER_ENV_FILE_NAME: Final = "miner.env"
 DEFAULT_TIMEOUT_SECONDS: Final = 5.0
 DEFAULT_CLIENT_READY_ATTEMPTS: Final = 10
 DEFAULT_CLIENT_READY_DELAY_SECONDS: Final = 1.0
@@ -35,7 +35,6 @@ DEFAULT_TCP_PROBE_TIMEOUT_SECONDS: Final = 1.0
 
 _SERVICE_NAME_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*$")
 _IDENTIFIER_RE: Final = re.compile(r"^[A-Za-z0-9_-]+$")
-_ENV_ASSIGNMENT_RE: Final = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
 class CommandRunner(Protocol):
@@ -150,11 +149,11 @@ def _default_use_sudo() -> bool:
     return os.environ.get("GOST_THREAD_USE_SUDO", "1") == "1"
 
 
-def _default_miner_env_file() -> Path:
+def _default_runtime_file() -> Path:
     config_dir = Path(
         os.environ.get("GOST_THREAD_CONFIG_DIR", str(DEFAULT_CONFIG_DIR))
     )
-    return config_dir / DEFAULT_MINER_ENV_FILE_NAME
+    return config_dir / "runtime.toml"
 
 
 def validate_service_name(service_name: str) -> str:
@@ -175,49 +174,6 @@ def validate_identifier(label: str, value: str) -> str:
             f"Invalid {label} name: {value!r}"
         )
     return value
-
-
-def read_env_value(path: Path, key: str) -> str:
-    """Read the last literal assignment of ``key`` from an env-style file."""
-
-    try:
-        content = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise MinerServiceControlError(
-            f"Miner runtime config not found: {path}"
-        ) from exc
-    except OSError as exc:
-        raise MinerServiceControlError(
-            f"Unable to read miner runtime config {path}: {exc}"
-        ) from exc
-
-    value: str | None = None
-    for line in content.splitlines():
-        match = _ENV_ASSIGNMENT_RE.fullmatch(line)
-        if match is not None and match.group(1) == key:
-            value = match.group(2)
-
-    if value is None:
-        raise MinerServiceControlError(
-            f"Missing {key} in miner runtime config: {path}"
-        )
-    return _unquote_env_value(value)
-
-
-def _unquote_env_value(value: str) -> str:
-    if not value:
-        return ""
-    try:
-        parts = shlex.split(value, comments=False, posix=True)
-    except ValueError as exc:
-        raise MinerServiceControlError(
-            f"Invalid quoted environment value: {value!r}"
-        ) from exc
-    if len(parts) > 1:
-        raise MinerServiceControlError(
-            f"Environment value must contain exactly one word: {value!r}"
-        )
-    return parts[0] if parts else ""
 
 
 def parse_pool_address(pool: str) -> tuple[str, int]:
@@ -253,7 +209,7 @@ class BaseApiMinerServiceControl:
         use_sudo: bool | None = None,
         service_name: str = MINER_SERVICE,
         client_service_name: str = GOST_CLIENT_SERVICE,
-        miner_env_file: str | os.PathLike[str] | None = None,
+        runtime_file: str | os.PathLike[str] | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         client_ready_attempts: int = DEFAULT_CLIENT_READY_ATTEMPTS,
         client_ready_delay: float = DEFAULT_CLIENT_READY_DELAY_SECONDS,
@@ -276,10 +232,10 @@ class BaseApiMinerServiceControl:
         self.use_sudo = _default_use_sudo() if use_sudo is None else use_sudo
         self.service_name = validate_service_name(service_name)
         self.client_service_name = validate_service_name(client_service_name)
-        self.miner_env_file = Path(
-            miner_env_file
-            if miner_env_file is not None
-            else _default_miner_env_file()
+        self.runtime_file = Path(
+            runtime_file
+            if runtime_file is not None
+            else _default_runtime_file()
         )
         self.timeout = timeout
         self.client_ready_attempts = client_ready_attempts
@@ -394,7 +350,7 @@ class BaseApiMinerServiceControl:
             )
 
         try:
-            pool = read_env_value(self.miner_env_file, "MINER_POOL")
+            pool = self._read_miner_pool()
             host, port = parse_pool_address(pool)
         except MinerServiceControlError as exc:
             return False, str(exc)
@@ -412,6 +368,12 @@ class BaseApiMinerServiceControl:
                 f"{self.client_ready_attempts} attempts"
             ),
         )
+
+    def _read_miner_pool(self) -> str:
+        try:
+            return load_runtime_state(self.runtime_file).miner_pool
+        except ConfigError as exc:
+            raise MinerServiceControlError(str(exc)) from exc
 
     def _query_status(self, service_name: str) -> ServiceStatus:
         return query_service_status(

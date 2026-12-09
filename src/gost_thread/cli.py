@@ -10,23 +10,33 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from gost_thread import __version__
 from gost_thread.base_apis.baseapi_install_gost import (
+    BaseApiInstallGost,
     GostInstallError,
     GostRole,
     install_gost,
 )
 from gost_thread.base_apis.baseapi_install_miners import (
-    MINER_IDS,
     BaseApiInstallMiners,
     MinerInstallError,
 )
 from gost_thread.base_apis.baseapi_manage_services import manage_service
+from gost_thread.base_apis.baseapi_profiles import (
+    validate_profile_miners,
+    validate_profile_names,
+)
+from gost_thread.base_apis.baseapi_run_direct import (
+    BaseApiRunDirect,
+    DirectRunError,
+)
 from gost_thread.base_apis.baseapi_service_control import (
     MinerServiceControlError,
 )
@@ -46,6 +56,14 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileValidationResult,
 )
 from gost_thread.base_utils.paths import PathLayout
+from gost_thread.config import (
+    ConfigError,
+    load_app_config,
+    load_miner_catalog,
+    load_runtime_state,
+    redact_document,
+    validate_app_against_catalog,
+)
 
 DEPLOYMENT_CONFIG_DIR = Path("/etc/gost-thread")
 GOST_SERVICES = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
@@ -116,6 +134,27 @@ def _deployment_config_dir(args: argparse.Namespace) -> Path:
     if environment:
         return _absolute_path(environment)
     return DEPLOYMENT_CONFIG_DIR
+
+
+def _config_file(args: argparse.Namespace) -> Path:
+    configured = getattr(args, "config_file", None)
+    if configured is not None:
+        return configured
+    return _runtime_config_dir(args) / "config.toml"
+
+
+def _miners_catalog_file(args: argparse.Namespace) -> Path:
+    configured = getattr(args, "miners_file", None)
+    if configured is not None:
+        return configured
+    return _runtime_config_dir(args) / "miners.toml"
+
+
+def _runtime_file(args: argparse.Namespace) -> Path:
+    configured = getattr(args, "runtime_file", None)
+    if configured is not None:
+        return configured
+    return _runtime_config_dir(args) / "runtime.toml"
 
 
 def _miners_layout(args: argparse.Namespace) -> PathLayout:
@@ -263,7 +302,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--config-dir",
         type=_absolute_path,
-        help="override the directory containing client.env and profiles.env",
+        help="override the directory containing config.toml and miners.toml",
     )
     parser.add_argument(
         "--project-dir",
@@ -429,6 +468,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also update installed GitHub-managed miners",
     )
+    miner_install.add_argument(
+        "--install-service",
+        action="store_true",
+        help="install and enable the TOML-based pearl-miner.service",
+    )
+    miner_install.add_argument(
+        "--systemd-dir",
+        type=_absolute_path,
+        help="override the systemd unit directory",
+    )
     miner_install.set_defaults(handler=_command_miners_install)
 
     miner_update = miner_commands.add_parser(
@@ -509,6 +558,46 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(services_status)
     services_status.set_defaults(handler=_command_services_status)
 
+    services_exec = service_commands.add_parser(
+        "exec",
+        help=argparse.SUPPRESS,
+    )
+    _add_common_options(services_exec)
+    _add_config_file_options(services_exec)
+    services_exec.add_argument(
+        "target",
+        choices=("gost-server", "gost-client", "pearl-miner"),
+    )
+    services_exec.add_argument(
+        "--miners-dir",
+        type=_absolute_path,
+        help="override the API-owned miner installation root",
+    )
+    services_exec.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        help="select platformdirs user or system paths",
+    )
+    services_exec.set_defaults(handler=_command_services_exec)
+
+    services_wait = service_commands.add_parser(
+        "wait-miner-pool",
+        help=argparse.SUPPRESS,
+    )
+    _add_common_options(services_wait)
+    _add_config_file_options(services_wait)
+    services_wait.add_argument(
+        "--attempts",
+        type=int,
+        default=60,
+    )
+    services_wait.add_argument(
+        "--delay",
+        type=float,
+        default=1.0,
+    )
+    services_wait.set_defaults(handler=_command_services_wait_miner_pool)
+
     for action in ("start", "stop", "restart"):
         service_action = service_commands.add_parser(
             action,
@@ -574,6 +663,116 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     api_serve.set_defaults(handler=_command_api_serve)
 
+    gateway = commands.add_parser(
+        "gateway",
+        help="enroll this computer with an identity API gateway",
+    )
+    gateway_commands = gateway.add_subparsers(
+        dest="gateway_command",
+        required=True,
+    )
+    gateway_enroll = gateway_commands.add_parser(
+        "enroll",
+        help="claim a node registration with a one-time code",
+    )
+    gateway_enroll.add_argument(
+        "--json",
+        action="store_true",
+        help="print a machine-readable JSON response",
+    )
+    gateway_enroll.add_argument(
+        "--config-dir",
+        type=_absolute_path,
+        help="directory for the generated node credential file",
+    )
+    gateway_enroll.add_argument(
+        "--gateway",
+        help="gateway URL or IP, defaults to $GOST_THREAD_GATEWAY_URL",
+    )
+    gateway_enroll.add_argument(
+        "--code",
+        required=True,
+        help="one-time enrollment code",
+    )
+    gateway_enroll.add_argument(
+        "--name",
+        default=socket.gethostname(),
+        help="display name for this node",
+    )
+    gateway_enroll.add_argument(
+        "--endpoint",
+        required=True,
+        help="HTTP API URL reachable by the gateway",
+    )
+    gateway_enroll.add_argument(
+        "--credentials-file",
+        type=_absolute_path,
+        help="override node-auth.env output path",
+    )
+    gateway_enroll.set_defaults(handler=_command_gateway_enroll)
+
+    config = commands.add_parser(
+        "config",
+        help="validate, show, or migrate TOML configuration",
+    )
+    config_commands = config.add_subparsers(
+        dest="config_command",
+        required=True,
+    )
+    config_validate = config_commands.add_parser(
+        "validate",
+        help="validate TOML configuration without changing files",
+    )
+    _add_common_options(config_validate)
+    _add_config_file_options(config_validate)
+    config_validate.set_defaults(handler=_command_config_validate)
+
+    config_show = config_commands.add_parser(
+        "show",
+        help="show configuration with sensitive values redacted",
+    )
+    _add_common_options(config_show)
+    _add_config_file_options(config_show)
+    config_show.set_defaults(handler=_command_config_show)
+
+    run = commands.add_parser(
+        "run",
+        help="run isolated foreground processes",
+    )
+    run_commands = run.add_subparsers(dest="run_command", required=True)
+    run_direct = run_commands.add_parser(
+        "direct",
+        help="run one GOST client and miner in the foreground",
+    )
+    _add_common_options(run_direct)
+    _add_config_file_options(run_direct)
+    run_direct.add_argument("--pool")
+    run_direct.add_argument("--miner")
+    run_direct.add_argument(
+        "--miner-arg",
+        action="append",
+        default=[],
+    )
+    run_direct.add_argument(
+        "--miners-dir",
+        type=_absolute_path,
+    )
+    run_direct.add_argument(
+        "--scope",
+        choices=("user", "system"),
+    )
+    run_direct.add_argument(
+        "--client-ready-attempts",
+        type=int,
+        default=60,
+    )
+    run_direct.add_argument(
+        "--client-ready-delay",
+        type=float,
+        default=0.2,
+    )
+    run_direct.set_defaults(handler=_command_run_direct)
+
     return parser
 
 
@@ -588,6 +787,24 @@ def _add_miner_selection(parser: argparse.ArgumentParser) -> None:
         "--all",
         action="store_true",
         help="select every registered miner",
+    )
+
+
+def _add_config_file_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config-file",
+        type=_absolute_path,
+        help="override config.toml",
+    )
+    parser.add_argument(
+        "--miners-file",
+        type=_absolute_path,
+        help="override miners.toml",
+    )
+    parser.add_argument(
+        "--runtime-file",
+        type=_absolute_path,
+        help="override runtime.toml",
     )
 
 
@@ -691,11 +908,11 @@ def _command_profiles_use(args: argparse.Namespace) -> int:
 
 def _command_miners_status(args: argparse.Namespace) -> int:
     selected = _selected_miners(args)
-    miner_ids = MINER_IDS if selected is None else selected
     installer = BaseApiInstallMiners(
         layout=_miners_layout(args),
         timeout=_timeout(args, 30.0),
     )
+    miner_ids = installer.miner_ids if selected is None else selected
     miners = [
         installer.get_miner_path_info(miner_id)
         for miner_id in miner_ids
@@ -729,6 +946,7 @@ def _run_miner_install(
     args: argparse.Namespace,
     *,
     update: bool,
+    install_service: bool = False,
 ) -> int:
     selected = _selected_miners(args)
     installer = BaseApiInstallMiners(
@@ -738,8 +956,20 @@ def _run_miner_install(
     results = installer.install_miners(selected, update=update)
     data = [result.to_dict() for result in results]
     succeeded = all(result.succeeded for result in results)
+    service_data: dict[str, Any] | None = None
+    if succeeded and install_service:
+        service_data = installer.install_service(
+            config_dir=_runtime_config_dir(args),
+            systemd_dir=args.systemd_dir or Path("/etc/systemd/system"),
+            systemctl_command=args.systemctl,
+            use_sudo=False if args.no_sudo else True,
+            timeout=_timeout(args, 30.0),
+        ).to_dict()
     if _wants_json(args):
-        _print_json(data)
+        payload: Any = data
+        if service_data is not None:
+            payload = {"miners": data, "service": service_data}
+        _print_json(payload)
     else:
         print(
             _table(
@@ -761,11 +991,17 @@ def _run_miner_install(
                     f"{result.miner_id}: {result.error}",
                     file=sys.stderr,
                 )
+        if service_data is not None:
+            print(f"Installed service: {service_data['unit_file']}")
     return 0 if succeeded else 1
 
 
 def _command_miners_install(args: argparse.Namespace) -> int:
-    return _run_miner_install(args, update=args.update)
+    return _run_miner_install(
+        args,
+        update=args.update,
+        install_service=args.install_service,
+    )
 
 
 def _command_miners_update(args: argparse.Namespace) -> int:
@@ -780,7 +1016,7 @@ def _command_miners_start(args: argparse.Namespace) -> int:
         miner_args=tuple(args.miner_arg),
         systemctl_command=args.systemctl,
         use_sudo=False if args.no_sudo else None,
-        miner_env_file=config_dir / "miner.env",
+        runtime_file=config_dir / "runtime.toml",
         config_dir=config_dir,
         timeout=_timeout(args, 5.0),
     )
@@ -868,10 +1104,84 @@ def _command_services_action(args: argparse.Namespace) -> int:
     return 0 if all(result.succeeded for result in results) else 1
 
 
+def _command_services_exec(args: argparse.Namespace) -> int:
+    config = load_app_config(_config_file(args))
+    if args.target == "gost-server":
+        gost_bin = BaseApiInstallGost(
+            config_dir=_runtime_config_dir(args),
+            project_dir=_project_dir(args),
+            environ=os.environ,
+            require_root=False,
+        ).get_gost_bin_path()
+        executable = str(gost_bin)
+        arguments = [executable, f"-L={config.server.listen}"]
+        environment = os.environ.copy()
+    elif args.target == "gost-client":
+        gost_bin = BaseApiInstallGost(
+            config_dir=_runtime_config_dir(args),
+            project_dir=_project_dir(args),
+            environ=os.environ,
+            require_root=False,
+        ).get_gost_bin_path()
+        runtime_path = _runtime_file(args)
+        local_forward = config.client.local_forward
+        remote_relay = config.client.remote_relay
+        if runtime_path.is_file():
+            runtime = load_runtime_state(runtime_path)
+            local_forward = (
+                runtime.client_local_forward or local_forward
+            )
+            remote_relay = runtime.client_remote_relay or remote_relay
+        executable = str(gost_bin)
+        arguments = [
+            executable,
+            f"-L={local_forward}",
+            f"-F={remote_relay}",
+        ]
+        environment = os.environ.copy()
+    else:
+        runtime = load_runtime_state(_runtime_file(args))
+        installer = BaseApiInstallMiners(
+            layout=_miners_layout(args),
+        )
+        executable = str(installer.get_miner_path(runtime.active_miner))
+        arguments = [executable, *runtime.miner_args]
+        environment = os.environ.copy()
+        os.chdir(installer.get_miner_workdir(runtime.active_miner))
+
+    os.execvpe(executable, arguments, environment)
+    return 0
+
+
+def _command_services_wait_miner_pool(args: argparse.Namespace) -> int:
+    if args.attempts < 1:
+        raise ValueError("attempts must be at least one")
+    if args.delay < 0:
+        raise ValueError("delay must not be negative")
+    runtime = load_runtime_state(_runtime_file(args))
+    from gost_thread.base_apis.baseapi_service_control import parse_pool_address
+
+    host, port = parse_pool_address(runtime.miner_pool)
+    last_error: OSError | None = None
+    for attempt in range(1, args.attempts + 1):
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return 0
+        except OSError as exc:
+            last_error = exc
+            if attempt < args.attempts:
+                time.sleep(args.delay)
+    raise OSError(
+        f"{host}:{port} is not ready after {args.attempts} attempts: "
+        f"{last_error}"
+    )
+
+
 def _command_api_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from gost_thread.http_api import APISettings, create_app
+    from gost_thread.http_api.settings import APIRole
 
     settings = APISettings.from_environment(
         config_dir=args.config_dir,
@@ -883,13 +1193,23 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         use_sudo=False if args.no_sudo else None,
         timeout=_timeout(args, 60.0),
     )
+    has_remote_identity = (
+        settings.role is APIRole.GATEWAY
+        and settings.oidc_issuer is not None
+        and settings.oidc_audience is not None
+    ) or (
+        settings.role is APIRole.NODE
+        and settings.node_id is not None
+        and settings.node_signing_key is not None
+    )
     if (
         args.host not in {"127.0.0.1", "::1", "localhost"}
         and settings.api_token is None
+        and not has_remote_identity
     ):
         raise ValueError(
-            "GOST_THREAD_API_TOKEN is required when the API binds "
-            "to a non-loopback address"
+            "remote API binding requires OIDC gateway configuration, "
+            "node enrollment, or GOST_THREAD_API_TOKEN"
         )
     uvicorn.run(
         create_app(settings),
@@ -899,6 +1219,144 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         access_log=not args.no_access_log,
     )
     return 0
+
+
+def _command_gateway_enroll(args: argparse.Namespace) -> int:
+    import httpx
+
+    gateway_url = (
+        args.gateway
+        or os.environ.get("GOST_THREAD_GATEWAY_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not gateway_url:
+        raise ValueError(
+            "--gateway or GOST_THREAD_GATEWAY_URL is required"
+        )
+    if not gateway_url.startswith(("http://", "https://")):
+        raise ValueError("gateway URL must use http:// or https://")
+    if "\n" in gateway_url or "\r" in gateway_url:
+        raise ValueError("gateway URL must not contain a newline")
+    endpoint = args.endpoint.strip().rstrip("/")
+    credentials_file = (
+        args.credentials_file
+        or _runtime_config_dir(args) / "node-auth.env"
+    )
+    try:
+        response = httpx.post(
+            f"{gateway_url}/api/v1/gateway/enroll",
+            json={
+                "code": args.code,
+                "name": args.name,
+                "endpoint": endpoint,
+            },
+            timeout=30,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        detail = ""
+        if "response" in locals():
+            try:
+                detail = str(response.json().get("error", {}).get("message"))
+            except ValueError:
+                detail = response.text[:500]
+        raise ValueError(
+            f"gateway enrollment failed: {detail or exc}"
+        ) from exc
+    if not payload.get("ok"):
+        error = payload.get("error") or {}
+        raise ValueError(
+            "gateway enrollment failed: "
+            f"{error.get('message', 'unknown error')}"
+        )
+    data = payload["data"]
+    node_id = str(data["node_id"])
+    node_signing_key = str(data["node_signing_key"])
+    values = {
+        "GOST_THREAD_ROLE": "node",
+        "GOST_THREAD_GATEWAY_URL": gateway_url,
+        "GOST_THREAD_NODE_ID": node_id,
+        "GOST_THREAD_NODE_SIGNING_KEY": node_signing_key,
+    }
+    content = "".join(f"{key}={value}\n" for key, value in values.items())
+    credentials_file.parent.mkdir(parents=True, exist_ok=True)
+    credentials_file.write_text(content, encoding="utf-8")
+    credentials_file.chmod(0o600)
+    result = {
+        "node_id": node_id,
+        "gateway_url": gateway_url,
+        "credentials_file": str(credentials_file),
+    }
+    if _wants_json(args):
+        _print_json(result)
+    else:
+        print(f"Node enrolled: {node_id}")
+        print(f"Gateway: {gateway_url}")
+        print(f"Credentials: {credentials_file}")
+    return 0
+
+
+def _command_config_validate(args: argparse.Namespace) -> int:
+    config = load_app_config(_config_file(args))
+    catalog = load_miner_catalog(_miners_catalog_file(args))
+    validate_app_against_catalog(config, catalog)
+    validate_profile_names(dict(config.profiles))
+    validate_profile_miners(
+        {miner.miner_id for miner in catalog.miners}
+    )
+    loaded = [str(_config_file(args)), str(_miners_catalog_file(args))]
+    runtime_path = _runtime_file(args)
+    if runtime_path.is_file():
+        load_runtime_state(runtime_path)
+        loaded.append(str(runtime_path))
+    data = {
+        "valid": True,
+        "loaded_files": loaded,
+        "profiles": len(config.profiles),
+        "miners": len(catalog.miners),
+    }
+    if _wants_json(args):
+        _print_json(data)
+    else:
+        print("Configuration is valid.")
+        print(f"Profiles: {data['profiles']}")
+        print(f"Miners: {data['miners']}")
+    return 0
+
+
+def _command_config_show(args: argparse.Namespace) -> int:
+    config = load_app_config(_config_file(args))
+    data = redact_document(config.document)
+    if _wants_json(args):
+        _print_json(data)
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _command_run_direct(args: argparse.Namespace) -> int:
+    result = BaseApiRunDirect(
+        config_dir=_runtime_config_dir(args),
+        config_file=_config_file(args),
+        miners_catalog_file=_miners_catalog_file(args),
+        runtime_file=_runtime_file(args),
+        layout=_miners_layout(args),
+        project_dir=_project_dir(args),
+        environ=os.environ,
+    ).run(
+        pool=args.pool,
+        miner=args.miner,
+        miner_args=tuple(args.miner_arg),
+        client_ready_attempts=args.client_ready_attempts,
+        client_ready_delay=args.client_ready_delay,
+    )
+    if _wants_json(args):
+        _print_json(result.to_dict())
+    else:
+        print(result.message)
+    return result.returncode
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -916,6 +1374,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         MinerInstallError,
         MinerServiceControlError,
         ProfileSwitchError,
+        DirectRunError,
+        ConfigError,
         OSError,
         ValueError,
     ) as exc:

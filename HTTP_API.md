@@ -52,23 +52,67 @@ uv run uvicorn gost_thread.http_api.app:app \
 
 ## 2. 鉴权
 
-设置 `GOST_THREAD_API_TOKEN` 后，除 `/health` 外的所有 `/api/v1` 接口都要求：
+默认 `standalone` 模式继续使用静态 Token。设置
+`GOST_THREAD_API_TOKEN` 后，除 `/health` 外的所有 `/api/v1` 接口都要求：
 
 ```http
 Authorization: Bearer <GOST_THREAD_API_TOKEN>
 ```
 
-未设置 token 时允许本机无鉴权访问，适合开发。绑定非 loopback 地址时，CLI
-会拒绝在未设置 token 的情况下启动：
+未设置 token 时允许本机无鉴权访问，适合开发。使用身份验证网关和多个节点时，
+不要继续向共享前端分发这个静态 Token，按照
+[AUTH_GATEWAY.md](AUTH_GATEWAY.md) 部署 `gateway` 和 `node` 角色。
 
-```bash
-export GOST_THREAD_API_TOKEN='use-a-long-random-value'
-uv run gost-thread api serve --host 0.0.0.0
+网关模式下，共享前端使用 OIDC Access Token：
+
+```http
+Authorization: Bearer <OIDC Access Token>
 ```
 
-不要在命令行参数中直接传 token，避免它出现在 shell 历史和进程列表中。
+所有通过网关校验的 OIDC 用户权限相同，可以访问该网关验证的全部节点。
+`GET /api/v1/auth/verified-ips` 返回这些节点当前解析出的全部 IP；详细说明见
+[AUTH_GATEWAY.md](AUTH_GATEWAY.md)。
 
-## 3. 响应格式
+静态 Token 在 `gateway`/`node` 模式下只接受 loopback 请求，作为本机应急入口。
+不要在命令行参数中直接传 Token，避免它出现在 shell 历史和进程列表中。
+
+节点下载 miner 制品时使用机器签名，不使用 OIDC 或静态 Token：
+
+```text
+X-GOST-Gateway-Node
+X-GOST-Gateway-Timestamp
+X-GOST-Gateway-Nonce
+X-GOST-Gateway-User: node:<node_id>
+X-GOST-Gateway-Signature
+```
+
+签名覆盖方法、路径、查询参数和请求体。机器认证要求节点已注册且未撤销；
+`verified-ips` 不能替代该签名。
+
+## 3. 跨域访问
+
+HTTP API 支持 CORS，并允许 `Authorization` 等请求头。响应还会通过
+`Access-Control-Expose-Headers` 暴露 `X-Request-ID`。未配置来源时为了兼容
+保留通配符：
+
+```http
+Access-Control-Allow-Origin: *
+```
+
+生产环境建议通过 `GOST_THREAD_CORS_ORIGINS` 限制允许的来源。多个来源使用
+逗号分隔，来源末尾的 `/` 会自动移除：
+
+```bash
+export GOST_THREAD_CORS_ORIGINS='https://admin.example.com,https://backup.example.com'
+```
+
+CORS 不启用 Cookie 凭证；网关使用 OIDC Bearer Token。设置空值可关闭 CORS：
+
+```bash
+export GOST_THREAD_CORS_ORIGINS=''
+```
+
+## 4. 响应格式
 
 所有接口使用统一 JSON 信封：
 
@@ -118,7 +162,7 @@ HTTP 状态码：
 | `502` | systemd、网络或外部命令失败 |
 | `503` | 采矿数据链路未运行 |
 
-## 4. API 列表
+## 5. API 列表
 
 | 方法 | 路径 | 功能 |
 | --- | --- | --- |
@@ -132,6 +176,8 @@ HTTP 状态码：
 | `GET` | `/api/v1/profiles/{pool}` | profile 详情 |
 | `POST` | `/api/v1/profiles/{pool}/activate` | 应用 profile |
 | `GET` | `/api/v1/miners` | 矿工安装状态 |
+| `GET` | `/api/v1/gateway/miners/{miner_id}/release` | 节点签名获取最新 GitHub Release 清单 |
+| `GET` | `/api/v1/gateway/miners/{miner_id}/artifacts/{digest}` | 节点签名复制已缓存制品 |
 | `POST` | `/api/v1/miners/install` | 安装矿工 |
 | `POST` | `/api/v1/miners/update` | 更新矿工 |
 | `POST` | `/api/v1/miners/start` | 准备 client 并启动矿工 |
@@ -141,7 +187,7 @@ HTTP 状态码：
 | `POST` | `/api/v1/services/install` | 安装 GOST 配置和 unit |
 | `POST` | `/api/v1/services/{service}/{action}` | 启动、停止或重启 GOST 服务 |
 
-## 5. curl 示例
+## 6. curl 示例
 
 以下示例假设：
 
@@ -256,7 +302,7 @@ curl -s -H "$AUTH" -X POST "$API/api/v1/services/gost-client/restart"
 curl -s -H "$AUTH" -X POST "$API/api/v1/services/all/restart"
 ```
 
-## 6. Python 客户端
+## 7. Python 客户端
 
 ```python
 import httpx
@@ -277,16 +323,18 @@ with httpx.Client(
 安装、更新和 profile 切换可能超过一分钟，客户端读写超时应单独设置，不能只依赖
 默认的 5 秒超时。
 
-## 7. 部署建议
+## 8. 部署建议
 
 HTTP API 会修改 `/etc`、矿工目录和 systemd 状态。生产部署建议：
 
 1. 只监听 `127.0.0.1` 或受防火墙保护的私网地址。
-2. 设置高强度 `GOST_THREAD_API_TOKEN`。
+2. 多节点部署使用身份验证网关和 OIDC，不在共享前端放置静态 Token。
 3. 远端访问通过 Nginx/Caddy 提供 TLS，不直接暴露 Uvicorn。
 4. API 只运行一个 worker；操作锁是进程内锁。
 5. 需要写系统目录时，以 root 运行并设置 `GOST_THREAD_USE_SUDO=0`。
 6. 不要把 token、钱包或密码写入访问日志。
+7. 生产环境通过 `GOST_THREAD_CORS_ORIGINS` 设置明确的前端来源白名单。
+8. 节点通过 HTTPS 和网关签名通信，只允许网关访问节点 API。
 
 systemd 示例：
 
@@ -315,14 +363,17 @@ WantedBy=multi-user.target
 
 ```bash
 GOST_THREAD_API_TOKEN=replace-with-a-long-random-token
+GOST_THREAD_CORS_ORIGINS=https://admin.example.com
 ```
 
 文件权限建议为 `0600`。
 
-## 8. 当前限制
+## 9. 当前限制
 
 - 安装、更新、profile 切换和服务操作当前是同步 HTTP 请求。
 - 同一时间只允许一个变更操作，第二个请求返回 `409`。
 - 操作锁和 API 状态保存在单个进程内，因此不要启动多个 worker。
 - 不提供通用 shell、任意 systemctl unit 或任意 systemd action 接口。
-- 默认不启用 CORS；Web 前端同源部署或由反向代理配置。
+- CORS 兼容默认仍允许任意来源；生产环境必须设置来源白名单。
+- 网关当前使用每节点 HMAC 请求签名，尚未实现 mTLS 证书签发。
+- 当前网关为单实例，不提供多网关高可用和集中式 Session。

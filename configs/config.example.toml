@@ -1,0 +1,74 @@
+schema_version = 1
+
+[app]
+role = "client"
+
+[network]
+github_api = "https://api.github.com"
+timeout_seconds = 30
+
+[miners.update]
+channel = "latest"
+verify_sha256 = true
+restart_active_service = true
+
+[gost.server]
+user = "gostuser"
+password = "CHANGE_ME_PASSWORD"
+listen = "relay+tls://gostuser:CHANGE_ME_PASSWORD@0.0.0.0:8443"
+
+[gost.client]
+user = "gostuser"
+password = "CHANGE_ME_PASSWORD"
+local_forward = "tcp://127.0.0.1:3333/pearl-ca1.luckypool.io:3360"
+remote_relay = "relay+tls://gostuser:CHANGE_ME_PASSWORD@YOUR_SERVER_IP_OR_DOMAIN:8443"
+
+[profile_defaults]
+default_pool = "luckypool"
+local_listen = "tcp://127.0.0.1:3333"
+worker_name = "rtx3090"
+wallet_address = "prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma"
+non_chain_address = "42tDL3WjX9XTnR1PUfgjUjFLndQvftqUT77PTgVjjKRMx6XSDqbYe98"
+
+[profiles.luckypool]
+target_host = "pearl-eu1.luckypool.io"
+target_port = 3360
+
+[profiles.alphapool]
+target_host = "eu1.alphapool.tech"
+target_port = 5566
+
+[profiles.pearlhash]
+target_host = "pool.pearlhash.xyz"
+target_port = 9000
+
+[profiles.pearlfortune]
+target_host = "global.pearlfortune.org"
+target_port = 443
+
+[profiles.herominers]
+target_host = "de.pearl.herominers.com"
+target_port = 1200
+
+[profiles.kryptex]
+target_host = "prl-eu.kryptex.network"
+target_port = 7048
+
+[profiles.peryn]
+target_host = "pool.peryn.ai"
+target_port = 3333
+
+[gpus.rtx3090]
+lock_core_clock = 1470
+core_clock_offset = 180
+memory_clock_offset = 405
+
+[gpus.rtx5070]
+lock_core_clock = 2497
+core_clock_offset = 180
+memory_clock_offset = 810
+
+[gpus.rtx5070ti]
+lock_core_clock = 2287
+core_clock_offset = 180
+memory_clock_offset = 810

@@ -15,11 +15,28 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+
+from gost_thread.base_utils.config_store import ConfigStore
+from gost_thread.base_utils.paths import PathLayout
+from gost_thread.base_apis.baseapi_install_gost import BaseApiInstallGost
+from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
+from gost_thread.base_apis.baseapi_profiles import (
+    PROFILE_SPECS,
+    validate_profile_miners,
+    validate_profile_names,
+)
+from gost_thread.config import (
+    AppConfig,
+    ConfigError,
+    MinerCatalog,
+    load_app_config,
+    load_miner_catalog,
+    runtime_document,
+)
 
 DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 DEFAULT_CONFIG_FILE_MODE: Final = 0o644
@@ -538,7 +555,7 @@ def _default_project_dir(environment: Mapping[str, str]) -> Path:
         Path.cwd(),
     ]
     for candidate in candidates:
-        if candidate is not None and (candidate / "configs/profiles.env").is_file():
+        if candidate is not None and (candidate / "configs/config.toml").is_file():
             return candidate
     return Path(__file__).resolve().parents[3]
 
@@ -553,160 +570,17 @@ def _contains_word(words: str, wanted: str) -> bool:
     return wanted in words.split()
 
 
-def _quote_env_value(value: str) -> str:
-    return "'" + value.replace("'", "'\\''") + "'"
-
-
-def _render_env(assignments: Sequence[tuple[str, str]]) -> str:
-    return "".join(f"{key}={_quote_env_value(value)}\n" for key, value in assignments)
-
-
-def _write_atomic(path: Path, content: str) -> None:
-    path.parent.mkdir(
-        parents=True,
-        mode=DEFAULT_CONFIG_DIRECTORY_MODE,
-        exist_ok=True,
-    )
-    temporary_path: Path | None = None
-    try:
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        temporary_path = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
-            temporary.write(content)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-            os.fchmod(temporary.fileno(), DEFAULT_CONFIG_FILE_MODE)
-        os.replace(temporary_path, path)
-        _fsync_directory(path.parent)
-    except OSError as exc:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-        raise ProfileConfigError(f"Unable to write {path}: {exc}") from exc
-
-
-def _write_runtime_atomically(
-    files: Mapping[Path, str],
-) -> None:
-    """Atomically replace related runtime files and roll back on failure."""
-
-    previous: dict[Path, bytes | None] = {}
-    staged: dict[Path, Path] = {}
-    replaced: list[Path] = []
-    try:
-        for path, content in files.items():
-            path.parent.mkdir(
-                parents=True,
-                mode=DEFAULT_CONFIG_DIRECTORY_MODE,
-                exist_ok=True,
-            )
-            try:
-                previous[path] = path.read_bytes()
-            except FileNotFoundError:
-                previous[path] = None
-            descriptor, temporary_name = tempfile.mkstemp(
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-            )
-            staged[path] = Path(temporary_name)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
-                temporary.write(content)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-                os.fchmod(temporary.fileno(), DEFAULT_CONFIG_FILE_MODE)
-
-        for path, temporary_path in staged.items():
-            os.replace(temporary_path, path)
-            replaced.append(path)
-
-        for path in files:
-            _fsync_directory(path.parent)
-    except OSError as exc:
-        for path, temporary_path in staged.items():
-            temporary_path.unlink(missing_ok=True)
-        for path in reversed(replaced):
-            original = previous[path]
-            try:
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    _write_bytes_atomic(path, original)
-            except OSError:
-                pass
-        raise ProfileConfigError(
-            f"Unable to update runtime configs: {exc}"
-        ) from exc
-
-
-def _write_bytes_atomic(path: Path, content: bytes) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as temporary:
-            temporary.write(content)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-            os.fchmod(temporary.fileno(), DEFAULT_CONFIG_FILE_MODE)
-        os.replace(temporary_path, path)
-    except BaseException:
-        temporary_path.unlink(missing_ok=True)
-        raise
-
-
-def _fsync_directory(path: Path) -> None:
-    if not hasattr(os, "O_DIRECTORY"):
-        return
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:
-        pass
-    finally:
-        os.close(descriptor)
-
-
-def _copy_template(source: Path, destination: Path) -> None:
-    if not source.is_file():
-        raise ProfileConfigError(
-            f"Missing config and template: {destination}, {source}"
-        )
-    try:
-        content = source.read_bytes()
-    except OSError as exc:
-        raise ProfileConfigError(
-            f"Unable to read config template {source}: {exc}"
-        ) from exc
-    destination.parent.mkdir(
-        parents=True,
-        mode=DEFAULT_CONFIG_DIRECTORY_MODE,
-        exist_ok=True,
-    )
-    _write_bytes_atomic(destination, content)
-
-
 class BaseApiSwitchProfile:
-    """Validate and activate one legacy pool/miner profile."""
+    """Validate and activate one code-defined profile from TOML configuration."""
 
     def __init__(
         self,
         *,
         config_dir: str | os.PathLike[str] | None = None,
         project_dir: str | os.PathLike[str] | None = None,
-        profiles_file: str | os.PathLike[str] | None = None,
-        miners_file: str | os.PathLike[str] | None = None,
-        client_file: str | os.PathLike[str] | None = None,
-        miner_file: str | os.PathLike[str] | None = None,
+        config_file: str | os.PathLike[str] | None = None,
+        miners_catalog_file: str | os.PathLike[str] | None = None,
+        runtime_file: str | os.PathLike[str] | None = None,
         restart_services: bool | None = None,
         systemctl_command: str | Sequence[str] | None = None,
         manage_krig_redirect: bool | None = None,
@@ -733,26 +607,20 @@ class BaseApiSwitchProfile:
 
         self.config_dir = selected_config_dir
         self.project_dir = selected_project_dir
-        self.template_dir = selected_project_dir / "configs"
-        self.profiles_file = Path(
-            profiles_file
-            if profiles_file is not None
-            else selected_config_dir / "profiles.env"
+        self.config_file = Path(
+            config_file
+            if config_file is not None
+            else selected_config_dir / "config.toml"
         )
-        self.miners_file = Path(
-            miners_file
-            if miners_file is not None
-            else selected_config_dir / "miners.env"
+        self.miners_catalog_file = Path(
+            miners_catalog_file
+            if miners_catalog_file is not None
+            else selected_config_dir / "miners.toml"
         )
-        self.client_file = Path(
-            client_file
-            if client_file is not None
-            else selected_config_dir / "client.env"
-        )
-        self.miner_file = Path(
-            miner_file
-            if miner_file is not None
-            else selected_config_dir / "miner.env"
+        self.runtime_file = Path(
+            runtime_file
+            if runtime_file is not None
+            else selected_config_dir / "runtime.toml"
         )
         self.environment = environment
         self.restart_services = (
@@ -880,7 +748,7 @@ class BaseApiSwitchProfile:
                 )
 
         return ProfileValidationResult(
-            profiles_file=self.profiles_file,
+            profiles_file=self.config_file,
             profiles=profiles,
             issues=tuple(issues),
         )
@@ -902,16 +770,9 @@ class BaseApiSwitchProfile:
                 "Please run as root when using /etc/gost-thread"
             )
 
-        restored_files = self._restore_missing_configs()
-        if not self.client_file.is_file():
-            raise ProfileConfigError(
-                f"Missing client config: {self.client_file}. "
-                "It contains relay credentials and is not recreated."
-            )
-
-        state = _EnvState.from_environment(self.environment)
-        state.load(self.profiles_file)
-        state.load(self.miners_file)
+        app_config, _miner_catalog, state = self._read_toml_state()
+        self._apply_api_miner_paths(state)
+        self._apply_code_profile_specs(state)
 
         pool_prefix = _config_prefix(pool)
         target_host = state.scalar(f"{pool_prefix}_TARGET_HOST")
@@ -929,13 +790,13 @@ class BaseApiSwitchProfile:
             )
         if not target_port:
             raise ProfileConfigError(
-                f"Missing {pool_prefix}_TARGET_PORT in {self.profiles_file}"
+                f"Missing profiles.{pool}.target_port in {self.config_file}"
             )
 
         miner = miner or default_miner
         if not miner:
             raise ProfileConfigError(
-                f"Missing {pool_prefix}_DEFAULT_MINER in {self.profiles_file}"
+                f"Missing code-defined default miner for {pool}"
             )
         miner = _validate_identifier("miner", miner)
 
@@ -955,9 +816,6 @@ class BaseApiSwitchProfile:
         miner_prefix = _config_prefix(miner)
         miner_bin = state.scalar(f"{miner_prefix}_BIN")
         miner_workdir = state.scalar(f"{miner_prefix}_WORKDIR")
-        miner_ld_library_path = state.scalar(
-            f"{miner_prefix}_LD_LIBRARY_PATH"
-        )
         miner_target_host = state.scalar(
             f"{pool_prefix}_{miner_prefix}_TARGET_HOST"
         )
@@ -971,45 +829,31 @@ class BaseApiSwitchProfile:
 
         if not local_listen:
             raise ProfileConfigError(
-                f"Missing LOCAL_LISTEN in {self.profiles_file}"
+                f"Missing profile_defaults.local_listen in {self.config_file}"
             )
         if not worker:
             raise ProfileConfigError(
-                f"Missing WORKER_NAME in {self.profiles_file}"
+                f"Missing profile_defaults.worker_name in {self.config_file}"
             )
         if not miner_bin:
             raise ProfileConfigError(
-                f"Missing {miner_prefix}_BIN in {self.miners_file}"
+                f"Missing API-resolved miner binary for {miner}"
             )
         if not miner_workdir:
             raise ProfileConfigError(
-                f"Missing {miner_prefix}_WORKDIR in {self.miners_file}"
+                f"Missing API-resolved miner workdir for {miner}"
             )
-
-        restored_profile_values: list[str] = []
-        if miner == "krig-miner":
-            restored_profile_values = self._restore_krig_settings(state)
-            if restored_profile_values:
-                state = _EnvState.from_environment(self.environment)
-                state.load(self.profiles_file)
-                state.load(self.miners_file)
-                miner_target_host = state.scalar(
-                    f"{pool_prefix}_{miner_prefix}_TARGET_HOST"
-                )
-                miner_target_port = state.scalar(
-                    f"{pool_prefix}_{miner_prefix}_TARGET_PORT"
-                )
 
         if miner_target_host or miner_target_port:
             if not miner_target_host:
                 raise ProfileConfigError(
                     f"Missing {pool_prefix}_{miner_prefix}_TARGET_HOST "
-                    f"in {self.profiles_file}"
+                    f"in code profile metadata"
                 )
             if not miner_target_port:
                 raise ProfileConfigError(
                     f"Missing {pool_prefix}_{miner_prefix}_TARGET_PORT "
-                    f"in {self.profiles_file}"
+                    f"in code profile metadata"
                 )
             target_host = miner_target_host
             target_port = miner_target_port
@@ -1041,36 +885,22 @@ class BaseApiSwitchProfile:
             extra_args=tuple(miner_args),
         )
 
-        client_values = self._read_client_values()
+        client_values = self._toml_client_values(app_config)
         local_forward = f"{local_listen}/{target_host}:{target_port}"
-        client_content = _render_env(
-            (
-                ("GOST_BIN", client_values["GOST_BIN"]),
-                ("GOST_USER", client_values["GOST_USER"]),
-                ("GOST_PASSWORD", client_values["GOST_PASSWORD"]),
-                ("LOCAL_FORWARD", local_forward),
-                ("REMOTE_RELAY", client_values["REMOTE_RELAY"]),
+        ConfigStore(
+            config_file=self.runtime_file,
+            backup_dir=self.runtime_file.parent / ".backups",
+        ).write(
+            runtime_document(
+                active_pool=pool,
+                active_miner=miner,
+                miner_pool=local_listen,
+                miner_args=built_args,
+                client_user=client_values["GOST_USER"],
+                client_password=client_values["GOST_PASSWORD"],
+                client_local_forward=local_forward,
+                client_remote_relay=client_values["REMOTE_RELAY"],
             )
-        )
-        miner_assignments: list[tuple[str, str]] = [
-            ("ACTIVE_POOL", pool),
-            ("ACTIVE_MINER", miner),
-            ("MINER_BIN", miner_bin),
-            ("MINER_WORKDIR", miner_workdir),
-            ("MINER_POOL", local_listen),
-            ("MINER_LD_LIBRARY_PATH", miner_ld_library_path),
-            ("MINER_ARG_COUNT", str(len(built_args))),
-        ]
-        miner_assignments.extend(
-            (f"MINER_ARG_{index}", argument)
-            for index, argument in enumerate(built_args)
-        )
-        miner_content = _render_env(miner_assignments)
-        _write_runtime_atomically(
-            {
-                self.client_file: client_content,
-                self.miner_file: miner_content,
-            }
         )
 
         krig_action = self._manage_krig_redirect(
@@ -1097,19 +927,17 @@ class BaseApiSwitchProfile:
             miner_bin=miner_bin,
             miner_workdir=miner_workdir,
             miner_args=built_args,
-            client_config_file=self.client_file,
-            miner_config_file=self.miner_file,
-            restored_profile_values=tuple(restored_profile_values),
+            client_config_file=self.config_file,
+            miner_config_file=self.runtime_file,
+            restored_profile_values=(),
             krig_redirect_action=krig_action,
             services_restarted=tuple(restarted),
-            restored_config_files=tuple(restored_files),
+            restored_config_files=(),
         )
 
     def _read_profile_state(self) -> _EnvState:
-        state = _EnvState.from_environment(self.environment)
-        state.load(self.profiles_file)
-        if self.miners_file.is_file():
-            state.load(self.miners_file)
+        _config, _catalog, state = self._read_toml_state()
+        self._apply_code_profile_specs(state)
         return state
 
     @staticmethod
@@ -1146,126 +974,144 @@ class BaseApiSwitchProfile:
             same_path = self.config_dir == DEFAULT_CONFIG_DIR
         return same_path and os.geteuid() != 0
 
-    def _restore_missing_configs(self) -> list[Path]:
-        restored: list[Path] = []
-        for destination, template_name in (
-            (self.profiles_file, "profiles.env"),
-            (self.miners_file, "miners.env"),
-        ):
-            if destination.is_file():
+    def _read_toml_state(
+        self,
+    ) -> tuple[AppConfig, MinerCatalog, _EnvState]:
+        try:
+            config = load_app_config(self.config_file)
+            catalog = load_miner_catalog(self.miners_catalog_file)
+            validate_profile_names(dict(config.profiles))
+            validate_profile_miners(
+                {miner.miner_id for miner in catalog.miners}
+            )
+        except (ConfigError, ValueError) as exc:
+            raise ProfileConfigError(str(exc)) from exc
+        state = _EnvState.from_environment(self.environment)
+        state.environment.update(
+            {
+                "DEFAULT_POOL": config.default_pool,
+                "LOCAL_LISTEN": config.local_listen,
+                "WORKER_NAME": config.worker_name,
+                "WALLET_ADDRESS": config.wallet_address,
+                "NOCKCHAIN_ADDRESS": config.non_chain_address,
+                "MINER_IDS": " ".join(
+                    miner.miner_id for miner in catalog.miners
+                ),
+            }
+        )
+        for miner in catalog.miners:
+            prefix = _config_prefix(miner.miner_id)
+            state.environment.pop(f"{prefix}_BIN", None)
+            state.environment.pop(f"{prefix}_WORKDIR", None)
+            state.environment.pop(f"{prefix}_LD_LIBRARY_PATH", None)
+        for name, profile in config.profiles.items():
+            prefix = _config_prefix(name)
+            state.environment.update(
+                {
+                    f"{prefix}_TARGET_HOST": profile.target_host,
+                    f"{prefix}_TARGET_PORT": str(profile.target_port),
+                }
+            )
+        return config, catalog, state
+
+    def _toml_client_values(self, config: AppConfig) -> dict[str, str]:
+        gost_bin = BaseApiInstallGost(
+            config_dir=self.config_dir,
+            project_dir=self.project_dir,
+            environ=self.environment,
+            require_root=False,
+        ).get_gost_bin_path(require_executable=False)
+        return {
+            "GOST_BIN": str(gost_bin),
+            "GOST_USER": config.client.user,
+            "GOST_PASSWORD": config.client.password,
+            "REMOTE_RELAY": config.client.remote_relay,
+        }
+
+    def _apply_api_miner_paths(self, state: _EnvState) -> None:
+        installer = BaseApiInstallMiners(
+            layout=self._path_layout(),
+        )
+        known = {
+            spec_id
+            for spec_id in installer.miner_ids
+        }
+        for miner_id in tuple(state.scalar("MINER_IDS").split()):
+            if miner_id not in known:
                 continue
-            _copy_template(self.template_dir / template_name, destination)
-            restored.append(destination)
-        return restored
-
-    def _restore_krig_settings(self, state: _EnvState) -> list[str]:
-        template_state = _EnvState.from_environment(self.environment)
-        template_state.load(self.template_dir / "profiles.env")
-        restored: list[str] = []
-        additions: list[str] = []
-
-        for key in (
-            "KRYPTEX_KRIG_MINER_TARGET_HOST",
-            "KRYPTEX_KRIG_MINER_TARGET_PORT",
-        ):
-            if state.scalar(key):
-                continue
-            value = template_state.scalar(key)
-            if not value:
-                raise ProfileConfigError(
-                    f"Missing required profile setting and template value: {key}"
-                )
-            additions.append(f"{key}={value}\n")
-            state.environment[key] = value
-            restored.append(key)
-
-        if additions:
-            try:
-                current = self.profiles_file.read_text(encoding="utf-8")
-            except OSError as exc:
-                raise ProfileConfigError(
-                    f"Unable to read {self.profiles_file}: {exc}"
-                ) from exc
-            if current and not current.endswith("\n"):
-                current += "\n"
-            _write_atomic(self.profiles_file, current + "".join(additions))
-        return restored
+            prefix = _config_prefix(miner_id)
+            state.environment[f"{prefix}_BIN"] = str(
+                installer.get_miner_path(miner_id, require_installed=False)
+            )
+            state.environment[f"{prefix}_WORKDIR"] = str(
+                installer.get_miner_workdir(miner_id)
+            )
+            state.environment.pop(f"{prefix}_LD_LIBRARY_PATH", None)
 
     @staticmethod
-    def _available_pools(state: _EnvState) -> list[str]:
-        registered_miners = tuple(
+    def _apply_code_profile_specs(state: _EnvState) -> None:
+        registered = tuple(
             miner
             for miner in state.scalar("MINER_IDS").split()
             if miner
         )
-        pools: list[str] = []
-        for key in state.environment:
-            if not key.endswith("_TARGET_HOST"):
+        for spec in PROFILE_SPECS.values():
+            prefix = _config_prefix(spec.name)
+            if not state.scalar(f"{prefix}_TARGET_HOST"):
                 continue
-            if f"{key[:-len('_TARGET_HOST')]}_TARGET_PORT" not in state.environment:
-                continue
-            prefix = key[: -len("_TARGET_HOST")]
-            overridden_miner = next(
-                (
-                    miner
-                    for miner in registered_miners
-                    if prefix.endswith(f"_{_config_prefix(miner)}")
-                ),
-                None,
+            state.environment[f"{prefix}_DEFAULT_MINER"] = spec.default_miner
+            state.environment[f"{prefix}_SUPPORTED_MINERS"] = " ".join(
+                spec.supported_miners
             )
-            if overridden_miner is not None:
-                parent_prefix = prefix[
-                    : -len(f"_{_config_prefix(overridden_miner)}")
-                ]
-                if (
-                    parent_prefix
-                    and f"{parent_prefix}_TARGET_HOST" in state.environment
-                ):
-                    continue
-            pools.append(prefix.lower().replace("_", "-"))
-        return sorted(set(pools))
+            state.environment.pop(f"{prefix}_WALLET", None)
+            state.environment.pop(f"{prefix}_PASSWORD", None)
+            for miner in registered:
+                miner_prefix = _config_prefix(miner)
+                state.environment.pop(
+                    f"{prefix}_{miner_prefix}_TARGET_HOST",
+                    None,
+                )
+                state.environment.pop(
+                    f"{prefix}_{miner_prefix}_TARGET_PORT",
+                    None,
+                )
+                state.arrays.pop(f"{prefix}_{miner_prefix}_ARGS", None)
+            for miner, endpoint in spec.target_overrides.items():
+                miner_prefix = _config_prefix(miner)
+                state.environment[
+                    f"{prefix}_{miner_prefix}_TARGET_HOST"
+                ] = endpoint.host
+                state.environment[
+                    f"{prefix}_{miner_prefix}_TARGET_PORT"
+                ] = str(endpoint.port)
+            for miner, arguments in spec.miner_args.items():
+                miner_prefix = _config_prefix(miner)
+                state.arrays[f"{prefix}_{miner_prefix}_ARGS"] = arguments
 
-    def _read_client_values(self) -> dict[str, str]:
-        values = {
-            key: self._read_client_value(key)
-            for key in ("GOST_BIN", "GOST_USER", "GOST_PASSWORD", "REMOTE_RELAY")
-        }
-        if not values["GOST_BIN"]:
-            raise ProfileConfigError(
-                f"Missing GOST_BIN in {self.client_file}"
-            )
-        if not values["REMOTE_RELAY"]:
-            raise ProfileConfigError(
-                f"Missing REMOTE_RELAY in {self.client_file}"
-            )
-        return values
-
-    def _read_client_value(self, key: str) -> str:
-        try:
-            content = self.client_file.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise ProfileConfigError(
-                f"Unable to read {self.client_file}: {exc}"
-            ) from exc
-
-        selected: str | None = None
-        for line in content.splitlines():
-            match = _ASSIGNMENT_RE.fullmatch(line)
-            if match is not None and match.group(1) == key:
-                selected = match.group(2)
-        if selected is None:
-            raise ProfileConfigError(
-                f"Missing {key} in {self.client_file}"
-            )
-
-        # Match the legacy reader: these client settings never legitimately
-        # contain shell quoting characters, and removing them repairs configs
-        # polluted by repeated re-quoting.
-        return (
-            selected.replace("\\", "")
-            .replace("'", "")
-            .replace('"', "")
+    def _path_layout(self) -> PathLayout:
+        base = PathLayout.from_environment(environ=self.environment)
+        return PathLayout(
+            scope=base.scope,
+            config_dir=self.config_dir,
+            data_dir=base.data_dir,
+            cache_dir=base.cache_dir,
+            state_dir=base.state_dir,
+            log_dir=base.log_dir,
+            runtime_dir=base.runtime_dir,
+            miners_dir=base.miners_dir,
         )
+
+    @staticmethod
+    def _available_pools(state: _EnvState) -> list[str]:
+        pools: list[str] = []
+        for spec in PROFILE_SPECS.values():
+            prefix = _config_prefix(spec.name)
+            if (
+                state.scalar(f"{prefix}_TARGET_HOST")
+                and state.scalar(f"{prefix}_TARGET_PORT")
+            ):
+                pools.append(spec.name)
+        return sorted(pools)
 
     def _build_miner_args(
         self,
@@ -1308,6 +1154,9 @@ class BaseApiSwitchProfile:
                 "{LOCAL_ADDRESS}": local_address,
                 "{TARGET_HOST}": target_host,
                 "{TARGET_PORT}": target_port,
+                "{WALLET}": wallet,
+                "{WORKER}": worker,
+                "{PASSWORD}": password,
             }
             arguments = tuple(
                 _replace_placeholders(argument, replacements)

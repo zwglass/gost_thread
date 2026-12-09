@@ -1,0 +1,223 @@
+"""Tests for strict TOML configuration and TOML-only profile switching."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import tomli_w
+
+from gost_thread.base_apis.baseapi_switch_profile import (
+    BaseApiSwitchProfile,
+    ProfileConfigError,
+)
+from gost_thread.config import (
+    load_app_config,
+    load_miner_catalog,
+    load_runtime_state,
+    redact_document,
+    validate_app_document,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TomlConfigurationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name).resolve()
+        self.config_file = self.root / "config.toml"
+        self.miners_file = self.root / "miners.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            self.config_file,
+        )
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            self.miners_file,
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_loads_pathless_config_and_catalog(self) -> None:
+        config = load_app_config(self.config_file)
+        catalog = load_miner_catalog(self.miners_file)
+
+        self.assertEqual(config.default_pool, "luckypool")
+        self.assertEqual(len(config.profiles), 7)
+        self.assertEqual(len(catalog.miners), 9)
+        self.assertEqual(
+            set(config.document["profiles"]["kryptex"]),
+            {"target_host", "target_port"},
+        )
+        self.assertNotIn("paths", config.document)
+        self.assertNotIn("bin", config.document["gost"]["server"])
+        self.assertNotIn("binary", catalog.document["miners"][0])
+        self.assertNotIn("workdir", catalog.document["miners"][0])
+
+    def test_redaction_masks_secrets_and_sensitive_arguments(self) -> None:
+        document = load_app_config(self.config_file).document
+
+        rendered = json.dumps(redact_document(document))
+
+        self.assertNotIn("CHANGE_ME_PASSWORD", rendered)
+        self.assertNotIn("prl1p22", rendered)
+        self.assertNotIn("x;d=262144", rendered)
+        self.assertIn("***", rendered)
+
+    def test_runtime_paths_in_toml_are_rejected(self) -> None:
+        document = {
+            "schema_version": 1,
+            "gost": {
+                "server": {
+                    "bin": "/usr/local/bin/gost",
+                    "listen": "relay+tls://example:8443",
+                },
+                "client": {
+                    "local_forward": "tcp://127.0.0.1:3333/pool:3333",
+                    "remote_relay": "relay+tls://example:8443",
+                },
+            },
+            "profile_defaults": {
+                "default_pool": "pool",
+                "local_listen": "tcp://127.0.0.1:3333",
+                "worker_name": "worker",
+            },
+            "profiles": {
+                "pool": {
+                    "target_host": "pool.example",
+                    "target_port": 3333,
+                }
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "must not configure"):
+            validate_app_document(document)
+
+    def test_miner_paths_in_toml_are_rejected(self) -> None:
+        self.miners_file.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "miners": [
+                        {
+                            "id": "srbminer",
+                            "source": "github",
+                            "install_type": "archive-dir",
+                            "binary_name": "SRBMiner-MULTI",
+                            "binary": "/tmp/SRBMiner-MULTI",
+                            "workdir": "/tmp",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(ValueError, "must not configure"):
+            load_miner_catalog(self.miners_file)
+
+    def test_code_owned_profile_fields_in_toml_are_rejected(self) -> None:
+        document = {
+            "schema_version": 1,
+            "gost": {
+                "server": {"listen": "relay+tls://example:8443"},
+                "client": {
+                    "local_forward": "tcp://127.0.0.1:3333/pool:3333",
+                    "remote_relay": "relay+tls://example:8443",
+                },
+            },
+            "profile_defaults": {
+                "default_pool": "luckypool",
+                "local_listen": "tcp://127.0.0.1:3333",
+                "worker_name": "worker",
+            },
+            "profiles": {
+                "luckypool": {
+                    "target_host": "pool.example",
+                    "target_port": 3333,
+                    "default_miner": "srbminer",
+                }
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "default_miner"):
+            validate_app_document(document)
+
+
+class TomlProfileSwitchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name).resolve()
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            self.root / "config.toml",
+        )
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            self.root / "miners.toml",
+        )
+        self.runtime_file = self.root / "runtime.toml"
+        self.api = BaseApiSwitchProfile(
+            config_dir=self.root,
+            project_dir=PROJECT_ROOT,
+            restart_services=False,
+            manage_krig_redirect=False,
+            environ={},
+            require_root=False,
+        )
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_lists_and_switches_from_toml(self) -> None:
+        names = {profile.name for profile in self.api.list_profiles()}
+        self.assertEqual(
+            names,
+            {
+                "alphapool",
+                "herominers",
+                "kryptex",
+                "luckypool",
+                "pearlfortune",
+                "pearlhash",
+                "peryn",
+            },
+        )
+
+        result = self.api.switch(
+            "alphapool",
+            miner="alpha-miner",
+            miner_args=("space ; $(literal)", ""),
+        )
+
+        runtime = load_runtime_state(self.runtime_file)
+        self.assertEqual(runtime.active_pool, "alphapool")
+        self.assertEqual(runtime.active_miner, "alpha-miner")
+        self.assertEqual(runtime.miner_args[-2:], ("space ; $(literal)", ""))
+        self.assertEqual(result.client_config_file, self.root / "config.toml")
+        self.assertEqual(result.miner_config_file, self.runtime_file)
+
+    def test_requires_config_toml_without_env_fallback(self) -> None:
+        (self.root / "config.toml").unlink()
+
+        with self.assertRaisesRegex(ProfileConfigError, "config.toml"):
+            self.api.list_profiles()
+
+    def test_krig_override_is_code_owned(self) -> None:
+        result = self.api.switch("kryptex", miner="krig-miner")
+
+        self.assertEqual(result.target_host, "prl.kryptex.network")
+        self.assertEqual(result.target_port, "8048")
+        self.assertEqual(
+            result.local_forward,
+            "tcp://127.0.0.1:8048/prl.kryptex.network:8048",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

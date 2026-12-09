@@ -74,6 +74,68 @@ class HTTPAPITests(unittest.TestCase):
         self.assertEqual(payload["request_id"], "request-123")
         self.assertEqual(payload["data"]["status"], "alive")
 
+    def test_cors_allows_cross_origin_requests_and_preflight(self) -> None:
+        response = self.client.get(
+            "/health",
+            headers={"Origin": "https://frontend.example"},
+        )
+        preflight = self.client.options(
+            "/api/v1/miners/start",
+            headers={
+                "Origin": "https://frontend.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization, content-type",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers["Access-Control-Allow-Origin"],
+            "*",
+        )
+        self.assertIn(
+            "X-Request-ID",
+            response.headers["Access-Control-Expose-Headers"],
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(
+            preflight.headers["Access-Control-Allow-Origin"],
+            "*",
+        )
+        self.assertIn(
+            "POST",
+            preflight.headers["Access-Control-Allow-Methods"],
+        )
+        self.assertEqual(
+            preflight.headers["Access-Control-Allow-Headers"],
+            "authorization, content-type",
+        )
+
+    def test_cors_can_restrict_origins(self) -> None:
+        settings = APISettings(
+            config_dir=self.settings.config_dir,
+            project_dir=self.settings.project_dir,
+            api_token="test-token",
+            cors_origins=("https://allowed.example",),
+            timeout=5,
+        )
+        client = TestClient(create_app(settings, service=self.service))
+
+        allowed = client.get(
+            "/health",
+            headers={"Origin": "https://allowed.example"},
+        )
+        denied = client.get(
+            "/health",
+            headers={"Origin": "https://denied.example"},
+        )
+
+        self.assertEqual(
+            allowed.headers["Access-Control-Allow-Origin"],
+            "https://allowed.example",
+        )
+        self.assertNotIn("Access-Control-Allow-Origin", denied.headers)
+
     def test_api_token_is_required_when_configured(self) -> None:
         response = self.client.get("/api/v1/status")
 
@@ -109,7 +171,7 @@ class HTTPAPITests(unittest.TestCase):
             supported_miners=("srbminer",),
         )
         validation = ProfileValidationResult(
-            profiles_file=self.settings.config_dir / "profiles.env",
+            profiles_file=self.settings.config_dir / "config.toml",
             profiles=(profile,),
             issues=(),
         )
@@ -257,6 +319,9 @@ class APISettingsTests(unittest.TestCase):
                     "GOST_THREAD_PROJECT_DIR": str(root / "project"),
                     "GOST_THREAD_MINERS_DIR": str(root / "miners"),
                     "GOST_THREAD_API_TOKEN": "secret",
+                    "GOST_THREAD_CORS_ORIGINS": (
+                        "https://admin.example, https://backup.example/"
+                    ),
                     "GOST_THREAD_SCOPE": "system",
                     "GOST_THREAD_USE_SUDO": "0",
                 },
@@ -266,6 +331,89 @@ class APISettingsTests(unittest.TestCase):
         self.assertEqual(settings.scope.value, "system")
         self.assertFalse(settings.use_sudo)
         self.assertEqual(settings.miners_dir, (root / "miners").resolve())
+        self.assertEqual(
+            settings.cors_origins,
+            ("https://admin.example", "https://backup.example"),
+        )
+
+    def test_environment_can_disable_cors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = APISettings.from_environment(
+                environ={
+                    "GOST_THREAD_CONFIG_DIR": str(root / "config"),
+                    "GOST_THREAD_PROJECT_DIR": str(root / "project"),
+                    "GOST_THREAD_CORS_ORIGINS": "",
+                },
+            )
+
+        self.assertEqual(settings.cors_origins, ())
+
+    def test_environment_sets_gateway_identity_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = APISettings.from_environment(
+                environ={
+                    "GOST_THREAD_CONFIG_DIR": str(root / "config"),
+                    "GOST_THREAD_PROJECT_DIR": str(root / "project"),
+                    "GOST_THREAD_ROLE": "gateway",
+                    "GOST_THREAD_GATEWAY_URL": (
+                        "https://10.0.0.20:8766"
+                    ),
+                    "GOST_THREAD_GATEWAY_DB": str(
+                        root / "state/gateway.sqlite3"
+                    ),
+                    "GOST_THREAD_GATEWAY_SIGNING_KEY": "master-secret",
+                    "GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS": (
+                        "10.0.0.21, 10.0.0.22:8765"
+                    ),
+                    "GOST_THREAD_OIDC_ISSUER": (
+                        "https://id.example.com/"
+                    ),
+                    "GOST_THREAD_OIDC_AUDIENCE": "gost-thread-gateway",
+                    "GOST_THREAD_OIDC_REQUIRED_ROLE": "gost-users",
+                    "GOST_THREAD_OIDC_REQUIRED_ROLES": (
+                        "admin, operator, viewer"
+                    ),
+                    "GOST_THREAD_OIDC_ROLES_CLAIM": (
+                        "realm_access.roles"
+                    ),
+                    "GOST_THREAD_OIDC_AUTHORIZED_PARTY": (
+                        "ai-platform-web"
+                    ),
+                },
+            )
+
+        self.assertEqual(settings.role.value, "gateway")
+        self.assertEqual(
+            settings.gateway_url,
+            "https://10.0.0.20:8766",
+        )
+        self.assertEqual(
+            settings.gateway_db,
+            (root / "state/gateway.sqlite3").resolve(),
+        )
+        self.assertEqual(
+            settings.gateway_allowed_node_hosts,
+            ("10.0.0.21", "10.0.0.22:8765"),
+        )
+        self.assertEqual(
+            settings.oidc_issuer,
+            "https://id.example.com",
+        )
+        self.assertEqual(settings.oidc_required_role, "gost-users")
+        self.assertEqual(
+            settings.oidc_required_roles,
+            ("gost-users", "admin", "operator", "viewer"),
+        )
+        self.assertEqual(
+            settings.oidc_roles_claim,
+            "realm_access.roles",
+        )
+        self.assertEqual(
+            settings.oidc_authorized_party,
+            "ai-platform-web",
+        )
 
 
 if __name__ == "__main__":

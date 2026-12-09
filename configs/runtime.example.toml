@@ -1,0 +1,19 @@
+schema_version = 1
+active_pool = "luckypool"
+active_miner = "srbminer"
+
+[client]
+
+[miner]
+pool = "tcp://127.0.0.1:3333"
+args = [
+    "--disable-cpu",
+    "--algorithm",
+    "pearlhash",
+    "--pool",
+    "tcp://127.0.0.1:3333",
+    "--wallet",
+    "prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma.rtx3090",
+    "--password",
+    "x",
+]

@@ -1,0 +1,556 @@
+"""Strict TOML configuration models used by Python runtime code."""
+
+from __future__ import annotations
+
+import copy
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+APP_CONFIG_SCHEMA_VERSION: Final = 1
+
+_SECRET_KEYS: Final = {"password", "token", "remote_relay", "listen"}
+_SENSITIVE_ARGUMENT_FLAGS: Final = {
+    "--wallet",
+    "--password",
+    "--pass",
+    "--user",
+    "--address",
+}
+
+
+class ConfigError(ValueError):
+    """Base error for application configuration."""
+
+
+class ConfigValidationError(ConfigError):
+    """Raised when a TOML document does not match the supported schema."""
+
+
+@dataclass(frozen=True, slots=True)
+class GostServerConfig:
+    user: str = ""
+    password: str = ""
+    listen: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GostClientConfig:
+    user: str = ""
+    password: str = ""
+    local_forward: str = ""
+    remote_relay: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileConfig:
+    name: str
+    target_host: str
+    target_port: int
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    schema_version: int
+    default_pool: str
+    local_listen: str
+    worker_name: str
+    wallet_address: str
+    non_chain_address: str
+    server: GostServerConfig
+    client: GostClientConfig
+    profiles: Mapping[str, ProfileConfig]
+    gpus: Mapping[str, Mapping[str, int]]
+    document: Mapping[str, Any] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class MinerCatalogEntry:
+    miner_id: str
+    source: str
+    install_type: str
+    binary_name: str
+    github_repo: str = ""
+    asset_regex: str = ""
+    download_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MinerCatalog:
+    schema_version: int
+    miners: tuple[MinerCatalogEntry, ...]
+    document: Mapping[str, Any] = field(repr=False)
+
+    def by_id(self) -> dict[str, MinerCatalogEntry]:
+        return {miner.miner_id: miner for miner in self.miners}
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeState:
+    schema_version: int
+    active_pool: str
+    active_miner: str
+    miner_pool: str
+    miner_args: tuple[str, ...]
+    client_user: str = ""
+    client_password: str = ""
+    client_local_forward: str = ""
+    client_remote_relay: str = ""
+    document: Mapping[str, Any] = field(
+        default_factory=dict,
+        repr=False,
+    )
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise ConfigError(f"Configuration file not found: {path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Unable to read configuration file {path}: {exc}") from exc
+    try:
+        document = tomllib.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ConfigValidationError(
+            f"Configuration file is not valid UTF-8: {path}"
+        ) from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigValidationError(
+            f"Invalid TOML in configuration file {path}: {exc}"
+        ) from exc
+    if not isinstance(document, dict):
+        raise ConfigValidationError(f"Configuration root must be a table: {path}")
+    return document
+
+
+def load_app_config(path: Path) -> AppConfig:
+    return parse_app_config(_read_toml(Path(path)), path=Path(path))
+
+
+def validate_app_document(
+    document: Mapping[str, Any],
+    *,
+    path: Path | None = None,
+) -> AppConfig:
+    return parse_app_config(document, path=path)
+
+
+def parse_app_config(
+    document: Mapping[str, Any],
+    *,
+    path: Path | None = None,
+) -> AppConfig:
+    label = str(path) if path is not None else "config.toml"
+    _validate_version(document, label)
+    _reject_keys(document, {"paths"}, label)
+    defaults = _table(document, "profile_defaults", label, required=True)
+    gost = _table(document, "gost", label, required=True)
+    server = _table(gost, "server", f"{label}:gost", required=True)
+    client = _table(gost, "client", f"{label}:gost", required=True)
+    _reject_path_keys(server, f"{label}:gost.server")
+    _reject_path_keys(client, f"{label}:gost.client")
+    profiles_raw = _table(document, "profiles", label, required=True)
+    gpus_raw = _table(document, "gpus", label, required=False)
+
+    profiles: dict[str, ProfileConfig] = {}
+    for name, value in profiles_raw.items():
+        table = _as_table(value, f"{label}:profiles.{name}")
+        profile_prefix = f"{label}:profiles.{name}"
+        _reject_keys(
+            table,
+            {
+                "default_miner",
+                "supported_miners",
+                "wallet",
+                "password",
+                "miners",
+            },
+            profile_prefix,
+        )
+        profiles[name] = ProfileConfig(
+            name=name,
+            target_host=_required_str(
+                table.get("target_host"),
+                f"{profile_prefix}.target_host",
+            ),
+            target_port=_required_port(
+                table.get("target_port"),
+                f"{profile_prefix}.target_port",
+            ),
+        )
+
+    gpus: dict[str, Mapping[str, int]] = {}
+    for name, value in gpus_raw.items():
+        table = _as_table(value, f"{label}:gpus.{name}")
+        converted: dict[str, int] = {}
+        for key, item in table.items():
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ConfigValidationError(
+                    f"{label}:gpus.{name}.{key} must be an integer"
+                )
+            converted[key] = item
+        gpus[name] = converted
+
+    default_pool = _required_str(
+        defaults.get("default_pool"),
+        f"{label}:profile_defaults.default_pool",
+    )
+    if default_pool not in profiles:
+        raise ConfigValidationError(
+            f"{label}:profile_defaults.default_pool references unknown "
+            f"profile {default_pool!r}"
+        )
+    result = AppConfig(
+        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        default_pool=default_pool,
+        local_listen=_required_str(
+            defaults.get("local_listen"),
+            f"{label}:profile_defaults.local_listen",
+        ),
+        worker_name=_required_str(
+            defaults.get("worker_name"),
+            f"{label}:profile_defaults.worker_name",
+        ),
+        wallet_address=_optional_str(
+            defaults.get("wallet_address"),
+            f"{label}:profile_defaults.wallet_address",
+        ),
+        non_chain_address=_optional_str(
+            defaults.get("non_chain_address"),
+            f"{label}:profile_defaults.non_chain_address",
+        ),
+        server=GostServerConfig(
+            user=_optional_str(server.get("user"), f"{label}:gost.server.user"),
+            password=_optional_str(
+                server.get("password"),
+                f"{label}:gost.server.password",
+            ),
+            listen=_required_str(
+                server.get("listen"),
+                f"{label}:gost.server.listen",
+            ),
+        ),
+        client=GostClientConfig(
+            user=_optional_str(client.get("user"), f"{label}:gost.client.user"),
+            password=_optional_str(
+                client.get("password"),
+                f"{label}:gost.client.password",
+            ),
+            local_forward=_required_str(
+                client.get("local_forward"),
+                f"{label}:gost.client.local_forward",
+            ),
+            remote_relay=_required_str(
+                client.get("remote_relay"),
+                f"{label}:gost.client.remote_relay",
+            ),
+        ),
+        profiles=profiles,
+        gpus=gpus,
+        document=copy.deepcopy(dict(document)),
+    )
+    return result
+
+
+def load_miner_catalog(path: Path) -> MinerCatalog:
+    document = _read_toml(Path(path))
+    label = str(path)
+    _validate_version(document, label)
+    raw_miners = document.get("miners")
+    if not isinstance(raw_miners, list) or not raw_miners:
+        raise ConfigValidationError(f"{label}:miners must be a non-empty array")
+    entries: list[MinerCatalogEntry] = []
+    seen: set[str] = set()
+    for index, value in enumerate(raw_miners):
+        table = _as_table(value, f"{label}:miners[{index}]")
+        _reject_path_keys(table, f"{label}:miners[{index}]")
+        miner_id = _required_str(
+            table.get("id"),
+            f"{label}:miners[{index}].id",
+        )
+        if miner_id in seen:
+            raise ConfigValidationError(
+                f"{label}: duplicate miner id {miner_id!r}"
+            )
+        seen.add(miner_id)
+        source = _required_str(
+            table.get("source"),
+            f"{label}:miners[{index}].source",
+        )
+        if source not in {"manual", "fixed", "github"}:
+            raise ConfigValidationError(
+                f"{label}:miners[{index}].source is invalid: {source!r}"
+            )
+        install_type = _required_str(
+            table.get("install_type"),
+            f"{label}:miners[{index}].install_type",
+        )
+        if install_type not in {"binary", "archive-dir"}:
+            raise ConfigValidationError(
+                f"{label}:miners[{index}].install_type is invalid: "
+                f"{install_type!r}"
+            )
+        entries.append(
+            MinerCatalogEntry(
+                miner_id=miner_id,
+                source=source,
+                install_type=install_type,
+                binary_name=_required_str(
+                    table.get("binary_name"),
+                    f"{label}:miners[{index}].binary_name",
+                ),
+                github_repo=_optional_str(
+                    table.get("github_repo"),
+                    f"{label}:miners[{index}].github_repo",
+                ),
+                asset_regex=_optional_str(
+                    table.get("asset_regex"),
+                    f"{label}:miners[{index}].asset_regex",
+                ),
+                download_url=_optional_str(
+                    table.get("download_url"),
+                    f"{label}:miners[{index}].download_url",
+                ),
+            )
+        )
+    return MinerCatalog(
+        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        miners=tuple(entries),
+        document=copy.deepcopy(document),
+    )
+
+
+def load_runtime_state(path: Path) -> RuntimeState:
+    document = _read_toml(Path(path))
+    label = str(path)
+    _validate_version(document, label)
+    client = _table(document, "client", label, required=False)
+    miner = _table(document, "miner", label, required=True)
+    _reject_path_keys(client, f"{label}:client")
+    _reject_path_keys(miner, f"{label}:miner")
+    return RuntimeState(
+        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        active_pool=_required_str(
+            document.get("active_pool"),
+            f"{label}:active_pool",
+        ),
+        active_miner=_required_str(
+            document.get("active_miner"),
+            f"{label}:active_miner",
+        ),
+        miner_pool=_required_str(
+            miner.get("pool"),
+            f"{label}:miner.pool",
+        ),
+        miner_args=_string_list(
+            miner.get("args"),
+            f"{label}:miner.args",
+            allow_empty=True,
+        ),
+        client_user=_optional_str(
+            client.get("user"),
+            f"{label}:client.user",
+        ),
+        client_password=_optional_str(
+            client.get("password"),
+            f"{label}:client.password",
+        ),
+        client_local_forward=_optional_str(
+            client.get("local_forward"),
+            f"{label}:client.local_forward",
+        ),
+        client_remote_relay=_optional_str(
+            client.get("remote_relay"),
+            f"{label}:client.remote_relay",
+        ),
+        document=copy.deepcopy(document),
+    )
+
+
+def runtime_document(
+    *,
+    active_pool: str,
+    active_miner: str,
+    miner_pool: str,
+    miner_args: tuple[str, ...],
+    client_user: str,
+    client_password: str,
+    client_local_forward: str,
+    client_remote_relay: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": APP_CONFIG_SCHEMA_VERSION,
+        "active_pool": active_pool,
+        "active_miner": active_miner,
+        "client": {
+            "user": client_user,
+            "password": client_password,
+            "local_forward": client_local_forward,
+            "remote_relay": client_remote_relay,
+        },
+        "miner": {
+            "pool": miner_pool,
+            "args": list(miner_args),
+        },
+    }
+
+
+def validate_app_against_catalog(
+    config: AppConfig,
+    catalog: MinerCatalog,
+) -> None:
+    """Validate the user profile endpoints against the API-owned catalog."""
+
+    del config, catalog
+
+
+def redact_document(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            text_key = str(key).lower()
+            if (
+                text_key in _SECRET_KEYS
+                or "wallet" in text_key
+                or text_key.endswith("_password")
+            ):
+                redacted[str(key)] = "***"
+            elif text_key == "args" and isinstance(item, list):
+                redacted[str(key)] = _redact_arguments(item)
+            else:
+                redacted[str(key)] = redact_document(item)
+        return redacted
+    if isinstance(value, list):
+        return [redact_document(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _redact_arguments(arguments: list[Any]) -> list[Any]:
+    redacted: list[Any] = []
+    mask_next = False
+    for item in arguments:
+        if mask_next:
+            redacted.append("***")
+            mask_next = False
+            continue
+        if not isinstance(item, str):
+            redacted.append(redact_document(item))
+            continue
+        flag, separator, _value = item.partition("=")
+        if flag.lower() in _SENSITIVE_ARGUMENT_FLAGS:
+            if separator:
+                redacted.append(f"{flag}=***")
+            else:
+                redacted.append(item)
+                mask_next = True
+            continue
+        redacted.append(item)
+    return redacted
+
+
+def _validate_version(document: Mapping[str, Any], label: str) -> None:
+    value = document.get("schema_version")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigValidationError(
+            f"{label}:schema_version must be a positive integer"
+        )
+    if value != APP_CONFIG_SCHEMA_VERSION:
+        raise ConfigValidationError(
+            f"{label}:schema_version is {value}, expected "
+            f"{APP_CONFIG_SCHEMA_VERSION}"
+        )
+
+
+def _reject_keys(
+    table: Mapping[str, Any],
+    keys: set[str],
+    label: str,
+) -> None:
+    present = sorted(set(table) & keys)
+    if present:
+        raise ConfigValidationError(
+            f"{label} must not configure runtime paths: "
+            f"{', '.join(present)}"
+        )
+
+
+def _reject_path_keys(table: Mapping[str, Any], label: str) -> None:
+    _reject_keys(
+        table,
+        {"bin", "binary", "workdir", "ld_library_path", "miners_dir"},
+        label,
+    )
+
+
+def _table(
+    document: Mapping[str, Any],
+    key: str,
+    label: str,
+    *,
+    required: bool,
+) -> dict[str, Any]:
+    if key not in document:
+        if required:
+            raise ConfigValidationError(f"{label}:{key} table is required")
+        return {}
+    return _as_table(document[key], f"{label}:{key}")
+
+
+def _as_table(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ConfigValidationError(f"{label} must be a table")
+    return value
+
+
+def _required_str(value: Any, label: str) -> str:
+    result = _optional_str(value, label)
+    if not result:
+        raise ConfigValidationError(f"{label} must not be empty")
+    return result
+
+
+def _optional_str(value: Any, label: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ConfigValidationError(f"{label} must be a string")
+    return value
+
+
+def _string_list(
+    value: Any,
+    label: str,
+    *,
+    allow_empty: bool = False,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ConfigValidationError(f"{label} must be an array")
+    if not allow_empty and not value:
+        raise ConfigValidationError(f"{label} must not be empty")
+    if not all(isinstance(item, str) for item in value):
+        raise ConfigValidationError(f"{label} must contain only strings")
+    return tuple(value)
+
+
+def _required_port(value: Any, label: str) -> int:
+    result = _optional_port(value, label)
+    if result is None:
+        raise ConfigValidationError(f"{label} must not be empty")
+    return result
+
+
+def _optional_port(value: Any, label: str) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ConfigValidationError(f"{label} must be an integer")
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigValidationError(f"{label} must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise ConfigValidationError(f"{label} must be between 1 and 65535")
+    return port

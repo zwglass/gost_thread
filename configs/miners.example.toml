@@ -1,0 +1,70 @@
+schema_version = 1
+
+[[miners]]
+id = "lpminer"
+source = "manual"
+binary_name = "lpminer"
+install_type = "binary"
+
+[[miners]]
+id = "alpha-miner"
+source = "fixed"
+install_type = "binary"
+binary_name = "alpha-miner"
+download_url = "https://pearl.alphapool.tech/downloads/alpha-miner"
+
+[[miners]]
+id = "wildrig"
+source = "github"
+github_repo = "andru-kun/wildrig-multi"
+asset_regex = "^wildrig-multi-linux-[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "wildrig-multi"
+
+[[miners]]
+id = "pearlfortune"
+source = "github"
+github_repo = "pearlfortune/pearl-miner"
+asset_regex = "^pearlfortune-v[0-9]+\\.[0-9]+\\.[0-9]+(fix)?\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "miner-cuda13"
+
+[[miners]]
+id = "peakminer"
+source = "github"
+github_repo = "peakminer/peakminer"
+asset_regex = "^peakminer-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "peakminer"
+
+[[miners]]
+id = "srbminer"
+source = "github"
+github_repo = "doktor83/SRBMiner-Multi"
+asset_regex = "^SRBMiner-Multi-[0-9]+-[0-9]+-[0-9]+-Linux\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "SRBMiner-MULTI"
+
+[[miners]]
+id = "krig-miner"
+source = "github"
+github_repo = "kryptex/krig-miner"
+asset_regex = "^krig-miner-[0-9]+\\.[0-9]+\\.[0-9]+-linux-x64\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "krig-miner"
+
+[[miners]]
+id = "onezerominer"
+source = "github"
+github_repo = "OneZeroMiner/onezerominer"
+asset_regex = "^onezerominer-linux-[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "onezerominer"
+
+[[miners]]
+id = "mhminer"
+source = "github"
+github_repo = "MH-Miner-Official/MH-Miner-Releases"
+asset_regex = "^MH-Miner-[0-9]+\\.[0-9]+\\.[0-9]+(fix)?-Linux\\.tar\\.gz$"
+install_type = "archive-dir"
+binary_name = "mhminer"

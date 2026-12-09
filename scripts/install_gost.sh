@@ -87,7 +87,7 @@ check_gost_installed() {
 install_config_files() {
   local name
 
-  for name in server.env client.env profiles.env; do
+  for name in server.env client.env; do
     if [[ -f "${CONFIG_DIR}/${name}" ]]; then
       echo "Preserving existing configuration: ${CONFIG_DIR}/${name}"
       continue

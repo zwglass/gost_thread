@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import tomli_w
+
 from gost_thread.base_apis.baseapi_start_miners import (
     BaseApiStartMiners,
     MinerStartStatus,
@@ -42,9 +44,19 @@ class BaseApiStartMinersTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.miner_env = self.root / "miner.env"
-        self.miner_env.write_text(
-            "MINER_POOL='tcp://127.0.0.1:3333'\n",
+        self.runtime_file = self.root / "runtime.toml"
+        self.runtime_file.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "active_pool": "luckypool",
+                    "active_miner": "srbminer",
+                    "miner": {
+                        "pool": "tcp://127.0.0.1:3333",
+                        "args": [],
+                    },
+                }
+            ),
             encoding="utf-8",
         )
         self.commands: list[tuple[str, ...]] = []
@@ -93,7 +105,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
     def test_starts_installed_miner_after_client_is_ready(self) -> None:
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(),
             tcp_probe=lambda _host, _port: True,
@@ -117,7 +129,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
     def test_restarts_inactive_client_before_starting_miner(self) -> None:
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(
                 states=[False, True],
@@ -147,7 +159,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
         switcher = mock.Mock(return_value=mock.Mock(succeeded=True))
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             profile_switcher=switcher,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(),
@@ -179,7 +191,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
         sleeps: list[float] = []
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(),
             tcp_probe=lambda _host, _port: False,
@@ -202,7 +214,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
     def test_profile_options_without_pool_are_rejected(self) -> None:
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(),
             tcp_probe=lambda _host, _port: True,
@@ -217,7 +229,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
     def test_started_command_with_non_running_service_is_failure(self) -> None:
         api = BaseApiStartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(miner_active=False),
             tcp_probe=lambda _host, _port: True,
@@ -227,6 +239,36 @@ class BaseApiStartMinersTests(unittest.TestCase):
 
         self.assertEqual(result.status, MinerStartStatus.FAILED)
         self.assertIn("did not start", result.message)
+
+    def test_client_readiness_can_use_runtime_toml(self) -> None:
+        runtime = self.root / "runtime.toml"
+        runtime.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "active_pool": "luckypool",
+                    "active_miner": "srbminer",
+                    "miner": {
+                        "pool": "tcp://127.0.0.1:4444",
+                        "args": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        probes: list[tuple[str, int]] = []
+        api = BaseApiStartMiners(
+            use_sudo=False,
+            runtime_file=runtime,
+            command_runner=self.command_runner,
+            status_provider=self.status_provider_factory(),
+            tcp_probe=lambda host, port: probes.append((host, port)) or True,
+        )
+
+        result = api.start_miner()
+
+        self.assertTrue(result.succeeded)
+        self.assertIn(("127.0.0.1", 4444), probes)
 
 
 if __name__ == "__main__":

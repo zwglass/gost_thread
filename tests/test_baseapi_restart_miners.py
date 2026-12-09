@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import tomli_w
+
 from gost_thread.base_apis.baseapi_restart_miners import (
     BaseApiRestartMiners,
     MinerRestartStatus,
@@ -40,9 +42,19 @@ class BaseApiRestartMinersTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.miner_env = self.root / "miner.env"
-        self.miner_env.write_text(
-            "MINER_POOL='tcp://127.0.0.1:3333'\n",
+        self.runtime_file = self.root / "runtime.toml"
+        self.runtime_file.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "active_pool": "luckypool",
+                    "active_miner": "srbminer",
+                    "miner": {
+                        "pool": "tcp://127.0.0.1:3333",
+                        "args": [],
+                    },
+                }
+            ),
             encoding="utf-8",
         )
         self.commands: list[tuple[str, ...]] = []
@@ -107,7 +119,7 @@ class BaseApiRestartMinersTests(unittest.TestCase):
     ) -> BaseApiRestartMiners:
         return BaseApiRestartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             profile_switcher=profile_switcher,
             command_runner=self.command_runner,
             status_provider=self.status_provider_factory(
@@ -215,7 +227,7 @@ class BaseApiRestartMinersTests(unittest.TestCase):
 
         api = BaseApiRestartMiners(
             use_sudo=False,
-            miner_env_file=self.miner_env,
+            runtime_file=self.runtime_file,
             command_runner=runner,
             status_provider=self.status_provider_factory(),
             tcp_probe=lambda _host, _port: True,

@@ -48,11 +48,14 @@ class CliTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.config_dir = self.root / "config"
         self.config_dir.mkdir()
-        for name in ("profiles.env", "miners.env", "client.env"):
-            shutil.copyfile(
-                PROJECT_ROOT / "configs" / name,
-                self.config_dir / name,
-            )
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            self.config_dir / "config.toml",
+        )
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            self.config_dir / "miners.toml",
+        )
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -146,8 +149,8 @@ class CliTests(unittest.TestCase):
             miner_bin="/tmp/miner",
             miner_workdir="/tmp",
             miner_args=("--wallet", "secret-wallet", "--password", "secret"),
-            client_config_file=self.config_dir / "client.env",
-            miner_config_file=self.config_dir / "miner.env",
+            client_config_file=self.config_dir / "config.toml",
+            miner_config_file=self.config_dir / "runtime.toml",
         )
 
         with mock.patch(
@@ -208,6 +211,120 @@ class CliTests(unittest.TestCase):
             [call.args[0] for call in manage.call_args_list],
             ["gost-server.service", "gost-client.service"],
         )
+
+    def test_config_validate_and_redacted_show(self) -> None:
+        code, stdout, _stderr = run_cli(
+            "config",
+            "validate",
+            "--config-dir",
+            str(self.config_dir),
+            "--json",
+        )
+        validated = json.loads(stdout)
+        self.assertEqual(code, 0)
+        self.assertTrue(validated["data"]["valid"])
+
+        code, stdout, _stderr = run_cli(
+            "config",
+            "show",
+            "--config-dir",
+            str(self.config_dir),
+            "--json",
+        )
+        shown = json.loads(stdout)
+        self.assertEqual(code, 0)
+        self.assertEqual(shown["data"]["gost"]["client"]["password"], "***")
+        self.assertNotIn("CHANGE_ME_PASSWORD", stdout)
+        self.assertNotIn("prl1p22", stdout)
+
+    def test_gateway_enroll_writes_private_node_credentials(self) -> None:
+        credentials = self.root / "node-auth.env"
+        response = mock.Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "ok": True,
+            "data": {
+                "node_id": "node-123",
+                "node_signing_key": "node-signing-secret",
+            },
+        }
+
+        with mock.patch("httpx.post", return_value=response) as post:
+            code, stdout, stderr = run_cli(
+                "gateway",
+                "enroll",
+                "--gateway",
+                "https://10.0.0.20:8766",
+                "--code",
+                "one-time-code",
+                "--name",
+                "worker-a",
+                "--endpoint",
+                "http://10.0.0.21:8765",
+                "--credentials-file",
+                str(credentials),
+                "--json",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertNotIn("node-signing-secret", stdout)
+        self.assertIn("node-123", stdout)
+        content = credentials.read_text(encoding="utf-8")
+        self.assertIn("GOST_THREAD_ROLE=node", content)
+        self.assertIn(
+            "GOST_THREAD_GATEWAY_URL=https://10.0.0.20:8766",
+            content,
+        )
+        self.assertIn(
+            "GOST_THREAD_NODE_SIGNING_KEY=node-signing-secret",
+            content,
+        )
+        self.assertEqual(credentials.stat().st_mode & 0o777, 0o600)
+        post.assert_called_once()
+
+    def test_service_exec_uses_runtime_toml_without_shell(self) -> None:
+        code, _stdout, _stderr = run_cli(
+            "profiles",
+            "use",
+            "luckypool",
+            "--miner",
+            "srbminer",
+            "--no-restart",
+            "--config-dir",
+            str(self.config_dir),
+            "--json",
+        )
+        self.assertEqual(code, 0)
+        miners_dir = self.root / "miners"
+        miner_bin = miners_dir / "srbminer/SRBMiner-MULTI"
+        miner_bin.parent.mkdir(parents=True)
+        miner_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        miner_bin.chmod(0o755)
+
+        with (
+            mock.patch("gost_thread.cli.os.chdir") as chdir,
+            mock.patch("gost_thread.cli.os.execvpe") as execvpe,
+        ):
+            code, _stdout, stderr = run_cli(
+                "services",
+                "exec",
+                "pearl-miner",
+                "--config-dir",
+                str(self.config_dir),
+                "--miners-dir",
+                str(miners_dir),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        chdir.assert_called_once()
+        executable, arguments, _environment = execvpe.call_args.args
+        self.assertTrue(executable.endswith("SRBMiner-MULTI"))
+        self.assertEqual(arguments[0], executable)
+        self.assertIn("--disable-cpu", arguments)
+        self.assertIn("--wallet", arguments)
+        self.assertNotIn("sh", executable)
 
 
 if __name__ == "__main__":

@@ -13,14 +13,11 @@ The process is managed by systemd, so it can:
 
 ```text
 configs/
-  server.env              # server listen config
-  client.env              # client forward config
-  miner.env               # active miner runtime config
-  miners.env              # miner binaries and download sources
-  profiles.env            # pools, credentials, and compatibility rules
+  config.example.toml     # GOST, pools, credentials, and GPU settings
+  miners.example.toml     # miner binaries and download sources
+  runtime.example.toml    # generated active miner state
 scripts/
   install_gost.sh         # install config and systemd services
-  install_pearl_miners.sh # install Pearl miner binaries and systemd services
   start_server.sh
   start_client.sh
   start_pearl_miners.sh
@@ -46,10 +43,48 @@ Python local CLI usage: [LOCAL_CLI.md](LOCAL_CLI.md)
 
 HTTP API usage: [HTTP_API.md](HTTP_API.md)
 
+Identity-aware multi-node gateway: [AUTH_GATEWAY.md](AUTH_GATEWAY.md)
+
+## TOML configuration
+
+The Python runtime reads three TOML files:
+
+```text
+config.toml     # user configuration, mode 0600
+miners.toml     # miner catalog, normally mode 0644
+runtime.toml    # generated active profile and argv
+```
+
+Copy the examples to `config.example.toml` and `miners.example.toml` only on a
+fresh checkout. The Python runtime requires `config.toml`; there is no fallback
+to `profiles.env`.
+
+```bash
+cp configs/config.example.toml configs/config.toml
+cp configs/miners.example.toml configs/miners.toml
+```
+
+Validate and inspect the result:
+
+```bash
+.venv/bin/gost-thread config validate
+.venv/bin/gost-thread config show
+```
+
+`config show` masks passwords, wallets, relay credentials, and sensitive miner
+arguments.
+
+Runtime paths are deliberately not part of the TOML schema. In particular,
+`bin`, `binary`, `workdir`, `ld_library_path`, and `miners_dir` are rejected.
+GOST paths come from `BaseApiInstallGost`; miner paths and working directories
+come from `BaseApiInstallMiners` and `PathLayout`.
+
 ## Requirements
 
-Install `gost` first and make sure the path matches `GOST_BIN` in the env files.
-GitHub-managed miner installation also requires `curl`, `jq`, and `tar`.
+Install `gost` first. Executable and miner directories are resolved by the
+Python base APIs from `PATH`, explicit API arguments, and `PathLayout`; they
+are not accepted in `config.toml` or `miners.toml`. Python-managed miner
+downloads do not require external `curl`, `jq`, or `tar` commands.
 
 Default path:
 
@@ -75,7 +110,7 @@ gost -L=relay+tls://gostuser:CHANGE_ME_PASSWORD@0.0.0.0:8443
 Configuration:
 
 ```bash
-configs/server.env
+configs/config.toml: [gost.server]
 ```
 
 ## Client
@@ -91,13 +126,13 @@ gost \
 Configuration:
 
 ```bash
-configs/client.env
+configs/config.toml: [gost.client]
 ```
 
 ## Pearl Miner
 
 The `pearl-miner.service` unit runs the active local miner behind the local
-client tunnel. The miner binary and arguments come from `miner.env`.
+client tunnel. The active miner and argv come from `runtime.toml`.
 
 ```bash
 ./SRBMiner-MULTI \
@@ -111,15 +146,17 @@ client tunnel. The miner binary and arguments come from `miner.env`.
 Configuration:
 
 ```bash
-configs/miner.env
-configs/miners.env
-configs/profiles.env
+configs/config.toml
+configs/miners.toml
+configs/runtime.toml
 ```
 
-`miners.env` owns download sources, executable paths, and working directories.
-`profiles.env` owns pool endpoints, default miners, allowed pool/miner combinations,
-and independent Bash argument arrays for each combination. `miner.env` is generated runtime state and
-stores each command argument separately so spaces and punctuation are preserved.
+`miners.toml` contains download metadata. Executable paths and working
+directories are owned by `BaseApiInstallMiners`. `config.toml` may contain only
+the global selection fields and one target host/port per code-defined pool.
+Default miners, supported combinations, miner-specific endpoints, passwords,
+and argv are defined in
+`src/gost_thread/base_apis/baseapi_profiles.py`.
 
 Default expected binary:
 
@@ -154,38 +191,21 @@ installer keeps an existing executable but never downloads it.
 Set an absolute `PEARL_MINERS_DIR` only when you intentionally want a different
 location; it remains supported for existing deployments and custom layouts.
 
-The installer preserves existing configuration files by default. Pass
-`--replace-config` to replace `miners.env` and `profiles.env` with the current
-repository templates. This resets pool, wallet, and miner installation settings;
-`PEARL_MINERS_DIR` is still adjusted to the selected installation directory.
-The runtime-generated `miner.env` is left untouched. When `--replace-config` is
-used, it is neither created nor overwritten from the static template.
-
 Profile switching commands and options are documented in [CLI.md](CLI.md).
 
-Configure each command in `profiles.env` using `<POOL>_<MINER>_ARGS`, with
-uppercase identifiers and hyphens replaced by underscores:
+The following `config.toml` fields are user-editable:
 
-```bash
-ALPHAPOOL_ALPHA_MINER_ARGS=(
-  --pool 'stratum+tcp://{LOCAL_ADDRESS}'
-  --address "${WALLET_ADDRESS}"
-  --worker "${WORKER_NAME}"
-  --password 'x;d=262144;mdl=your-mdl-address'
-)
+```text
+profile_defaults.default_pool
+profile_defaults.local_listen
+profile_defaults.worker_name
+profile_defaults.wallet_address
+profile_defaults.non_chain_address
+profiles.<pool>.target_host
+profiles.<pool>.target_port
 ```
 
-Each array element is one literal argument. Shell variables expand when the
-configuration is sourced. `{LOCAL_ADDRESS}`, `{TARGET_HOST}`, and `{TARGET_PORT}`
-are replaced after miner-specific endpoint overrides; extra `--miner-arg` values
-are appended literally. The executable and working directory stay in `miners.env`.
-Krig's TLS endpoint and network redirect handling still apply.
-
-Existing installed profiles without an array use the legacy argument builder and
-pool wallet/password fields. Add arrays to `/etc/gost-thread/profiles.env` to
-migrate while preserving your settings. `--replace-config` installs the new
-repository template and resets your pool and wallet settings. Arrays must be
-nonempty indexed Bash arrays; plain command strings are rejected.
+All other profile behavior is code-owned in `baseapi_profiles.py`.
 
 The `pearlhash` profile uses WildRig Multi from
 https://github.com/andru-kun/wildrig-multi. The project documents this command
@@ -324,11 +344,8 @@ with `--algo pearlhash`. The installer selects `onezerominer-linux-X.Y.Z.tar.gz`
 from the latest stable GitHub Release. Its pool connection uses the existing
 local GOST tunnel and the configured `<wallet>.<worker>` username.
 
-For existing installations, add the OneZeroMiner entries from `configs/miners.env`
-and `configs/profiles.env` to the corresponding files in `/etc/gost-thread/`.
-Alternatively, `--replace-config onezerominer` refreshes both files from the
-repository templates; save custom wallets, workers, paths, and pool settings
-before using it and reapply them before starting the miner.
+OneZeroMiner is included in the code-defined profile catalog. Install or update
+it with `gost-thread miners install onezerominer --update`.
 
 KRig validates the official pool address. Its host-level redirect routes the
 official TLS connection through the local GOST listener using an iptables
@@ -368,9 +385,9 @@ The resulting path is:
 SRBMiner-MULTI -> 127.0.0.1:3333 -> gost-client.service -> prl.kryptex.network:7048
 ```
 
-Pools are defined in `configs/profiles.env`; miner installation properties are
-defined independently in `configs/miners.env`. `switch_profile.sh` validates the
-declared pool/miner combination and expands its configured argument array. All supported combinations run through `pearl-miner.service`.
+Pool endpoints are user-configurable in `config.toml`. Pool/miner combinations
+and argv are code-owned. `switch_profile.sh` delegates to Python, which applies
+the selected code-defined profile through `pearl-miner.service`.
 
 For profiles that use GOST, `start_pearl_miners.sh` checks `gost-client.service` and
 the local pool endpoint before starting the miner. If the client tunnel is
@@ -382,56 +399,20 @@ Service status, process diagnostics, and log commands are documented in
 
 ## Install
 
-### One-Line GitHub Install
+### Python Install
 
-Use the GitHub installer from `zwglass/gost_thread`.
-Installation commands and options are documented in [CLI.md](CLI.md).
+The shell project installer has been removed. Install dependencies and use the
+Python CLI:
 
-The installer will:
-
-- install `gost` first if it is missing
-- create the project at `/opt/gost_thread`
-- ask for the GOST username and password
-- ask for the server IP or domain when installing the client
-- copy config files to `/etc/gost-thread/`
-- copy systemd services to `/etc/systemd/system/`
-- enable the selected service
-- start the selected service
-
-Use the same GOST username and password on the server and client.
-The username and password may contain only letters, numbers, dot, underscore, and hyphen.
-
-Environment variables supported by the installer:
-
-```text
-GOST_SERVER_HOST      # required for client or both
-GOST_AUTH_USER        # default: gostuser
-GOST_AUTH_PASSWORD    # required
-GOST_SERVER_PORT      # default: 8443
-GOST_LOCAL_PORT       # default: 3333
-GOST_TARGET_HOST      # default: pearl-ca1.luckypool.io
-GOST_TARGET_PORT      # default: 3360
+```bash
+uv sync --locked
+.venv/bin/gost-thread config validate
+.venv/bin/gost-thread miners install --all --install-service
+.venv/bin/gost-thread services install --role client
 ```
 
-`GOST_TARGET_HOST` and `GOST_TARGET_PORT` initialize the default `luckypool`
-profile during one-line client installs. Additional profiles can be edited in
-`/etc/gost-thread/profiles.env`.
-
-### Local Install
-
-Local installation commands are documented in [CLI.md](CLI.md).
-
-This copies config files to:
-
-```text
-/etc/gost-thread/
-```
-
-And service files to:
-
-```text
-/etc/systemd/system/
-```
+Configuration is installed under `/etc/gost-thread` and systemd units under
+`/etc/systemd/system` when privileged paths are selected.
 
 ## Nvidia GPU Power Limit
 

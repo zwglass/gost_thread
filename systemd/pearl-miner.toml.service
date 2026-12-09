@@ -1,0 +1,17 @@
+[Unit]
+Description=Pearl Miner (TOML)
+After=network-online.target gost-client.service
+Wants=network-online.target
+Requires=gost-client.service
+
+[Service]
+Type=simple
+Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@
+ExecStartPre=@PYTHON@ -m gost_thread services wait-miner-pool --config-dir @CONFIG_DIR@
+ExecStart=@PYTHON@ -m gost_thread services exec pearl-miner --config-dir @CONFIG_DIR@
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -6,19 +6,31 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
+from urllib.parse import urlsplit
+
+import tomli_w
 
 from gost_thread.base_apis.baseapi_install_miners import (
     BaseApiInstallMiners,
+    MinerDownloadError,
+    MinerDownloadSource,
     MinerDigestError,
     MinerInstallStatus,
     MinerNotInstalledError,
     get_miner_path,
     get_miner_path_info,
+)
+from gost_thread.base_utils.request_signature import (
+    SIGNATURE_HEADERS,
+    ReplayCache,
+    verify_signed_request,
 )
 from gost_thread.base_utils.paths import PathLayout
 
@@ -186,6 +198,178 @@ class BaseApiInstallMinersTests(unittest.TestCase):
         expected = self.layout.miner_binary("srbminer", "SRBMiner-MULTI")
         self.assertFalse(expected.exists())
 
+    def test_gateway_source_never_contacts_github_directly(self) -> None:
+        archive = tar_gz(
+            "srbminer/SRBMiner-MULTI",
+            b"#!/bin/sh\necho gateway\n",
+        )
+        digest = hashlib.sha256(archive).hexdigest()
+        node_id = "node-1"
+        node_key = "node-signing-key-" + "x" * 32
+        calls: list[str] = []
+
+        def signed_headers(request: Any) -> dict[str, str]:
+            raw_headers = {
+                name.lower(): value
+                for name, value in request.header_items()
+            }
+            return {
+                name: raw_headers.get(name.lower(), "")
+                for name in SIGNATURE_HEADERS
+            }
+
+        def verify(request: Any) -> None:
+            parsed = urlsplit(request.full_url)
+            target = parsed.path
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            identity = verify_signed_request(
+                headers=signed_headers(request),
+                method=request.get_method(),
+                target=target,
+                body=b"",
+                secret=node_key,
+                expected_node_id=node_id,
+                max_age=60,
+                replay_cache=ReplayCache(),
+            )
+            self.assertEqual(identity, f"node:{node_id}")
+
+        def opener(request: Any, *, timeout: float) -> FakeResponse:
+            self.assertGreater(timeout, 0)
+            calls.append(request.full_url)
+            verify(request)
+            if request.full_url.endswith("/release"):
+                return FakeResponse(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "miner_id": "srbminer",
+                                "release_tag": "v1.2.3",
+                                "asset_name": (
+                                    "SRBMiner-Multi-1-2-3-Linux.tar.gz"
+                                ),
+                                "sha256": digest,
+                                "artifact_path": (
+                                    "/api/v1/gateway/miners/srbminer/"
+                                    f"artifacts/{digest}"
+                                ),
+                            },
+                        }
+                    ).encode()
+                )
+            return FakeResponse(archive)
+
+        installer = BaseApiInstallMiners(
+            layout=self.layout,
+            opener=opener,
+            retry_delay=0,
+            download_source=MinerDownloadSource.GATEWAY,
+            gateway_url="https://gateway.example.com",
+            node_id=node_id,
+            node_signing_key=node_key,
+        )
+
+        result = installer.install_miner("srbminer")
+
+        self.assertEqual(result.status, MinerInstallStatus.INSTALLED)
+        self.assertTrue(result.path.is_file())
+        self.assertTrue(
+            all("gateway.example.com" in url for url in calls),
+            calls,
+        )
+        self.assertEqual(len(calls), 2)
+        metadata = (
+            result.path.parent / ".gost-thread-release.env"
+        ).read_text(encoding="utf-8")
+        self.assertIn("DOWNLOAD_SOURCE='gateway'", metadata)
+
+    def test_github_artifact_cache_is_immutable_and_verified(self) -> None:
+        archive = tar_gz(
+            "srbminer/SRBMiner-MULTI",
+            b"#!/bin/sh\necho cached\n",
+        )
+        digest = hashlib.sha256(archive).hexdigest()
+        asset_calls: list[str] = []
+        release = {
+            "tag_name": "v1.2.3",
+            "assets": [
+                {
+                    "name": "SRBMiner-Multi-1-2-3-Linux.tar.gz",
+                    "browser_download_url": (
+                        "https://example.test/srbminer.tar.gz"
+                    ),
+                    "digest": f"sha256:{digest}",
+                }
+            ],
+        }
+
+        def opener(request: Any, *, timeout: float) -> FakeResponse:
+            if request.full_url.endswith("/releases/latest"):
+                return FakeResponse(json.dumps(release).encode())
+            asset_calls.append(request.full_url)
+            return FakeResponse(archive)
+
+        installer = BaseApiInstallMiners(
+            layout=self.layout,
+            opener=opener,
+            retry_delay=0,
+            download_source=MinerDownloadSource.GITHUB,
+        )
+
+        first = installer.resolve_github_artifact("srbminer")
+        second = installer.resolve_github_artifact("srbminer")
+
+        self.assertEqual(first.path, second.path)
+        self.assertEqual(first.digest, digest)
+        self.assertEqual(len(asset_calls), 1)
+        self.assertEqual(
+            first.path.parent,
+            self.layout.miner_artifact_dir("srbminer", digest),
+        )
+        tampered = installer.get_cached_github_artifact(
+            "srbminer",
+            digest,
+        )
+        tampered.path.write_bytes(b"tampered")
+        with self.assertRaises(MinerDigestError):
+            installer.get_cached_github_artifact("srbminer", digest)
+
+    def test_gateway_source_requires_node_credentials(self) -> None:
+        installer = BaseApiInstallMiners(
+            layout=self.layout,
+            download_source=MinerDownloadSource.GATEWAY,
+            gateway_url="https://gateway.example.com",
+        )
+
+        with self.assertRaisesRegex(MinerDownloadError, "GOST_THREAD_NODE_ID"):
+            installer.install_miner("srbminer")
+
+    def test_gateway_failure_does_not_fallback_to_github(self) -> None:
+        calls: list[str] = []
+
+        def opener(request: Any, *, timeout: float) -> FakeResponse:
+            calls.append(request.full_url)
+            raise URLError("gateway unavailable")
+
+        installer = BaseApiInstallMiners(
+            layout=self.layout,
+            opener=opener,
+            retry_delay=0,
+            retries=1,
+            download_source=MinerDownloadSource.GATEWAY,
+            gateway_url="https://gateway.example.com",
+            node_id="node-1",
+            node_signing_key="node-signing-key-" + "x" * 32,
+        )
+
+        with self.assertRaises(MinerDownloadError):
+            installer.install_miner("srbminer")
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn("gateway.example.com", calls[0])
+
     def test_miner_path_interface_and_manual_miner(self) -> None:
         installer = BaseApiInstallMiners(layout=self.layout)
 
@@ -213,6 +397,67 @@ class BaseApiInstallMinersTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].status, MinerInstallStatus.FAILED)
         self.assertIn("Unknown miner", results[0].error)
+
+    def test_toml_catalog_controls_id_while_api_derives_paths(self) -> None:
+        expected = self.layout.miner_binary("custom", "miner-bin")
+        catalog = self.layout.config_dir / "miners.toml"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "miners": [
+                        {
+                            "id": "custom",
+                            "source": "manual",
+                            "install_type": "binary",
+                            "binary_name": "miner-bin",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        expected.parent.mkdir(parents=True)
+        expected.write_text("#!/bin/sh\n", encoding="utf-8")
+        expected.chmod(0o755)
+
+        installer = BaseApiInstallMiners(layout=self.layout)
+
+        self.assertEqual(installer.miner_ids, ("custom",))
+        self.assertEqual(installer.get_miner_path("custom"), expected)
+        self.assertEqual(
+            installer.get_miner_workdir("custom"),
+            self.layout.miner_workdir("custom"),
+        )
+        self.assertEqual(
+            installer.get_miner_path_info("custom")["workdir"],
+            str(self.layout.miner_workdir("custom")),
+        )
+
+    def test_installs_toml_pearl_miner_service(self) -> None:
+        template = self.root / "pearl-miner.toml.service"
+        template.write_text(
+            "[Service]\n"
+            "ExecStart=@PYTHON@ -m gost_thread services exec pearl-miner "
+            "--config-dir @CONFIG_DIR@\n",
+            encoding="utf-8",
+        )
+        systemd_dir = self.root / "systemd"
+        installer = BaseApiInstallMiners(layout=self.layout)
+
+        result = installer.install_service(
+            config_dir=self.layout.config_dir,
+            systemd_dir=systemd_dir,
+            template_file=template,
+            systemctl_command=(sys.executable, "-c", "raise SystemExit(0)"),
+        )
+
+        self.assertTrue(result.enabled)
+        self.assertEqual(result.unit_file, systemd_dir / "pearl-miner.service")
+        content = result.unit_file.read_text(encoding="utf-8")
+        self.assertIn(sys.executable, content)
+        self.assertIn(str(self.layout.config_dir), content)
 
 
 if __name__ == "__main__":

@@ -369,6 +369,23 @@ installer = BaseApiInstallMiners(
 )
 ```
 
+身份验证网关中的节点应从网关复制 GitHub 制品：
+
+```python
+installer = BaseApiInstallMiners(
+    layout=layout,
+    download_source="gateway",
+    gateway_url="https://10.0.0.20:8766",
+    node_id="<node-id>",
+    node_signing_key="<node-signing-key>",
+)
+result = installer.install_miner("srbminer", update=True)
+```
+
+这些参数也可通过 `GOST_THREAD_GATEWAY_URL`、`GOST_THREAD_NODE_ID`、
+`GOST_THREAD_NODE_SIGNING_KEY` 和 `GOST_THREAD_MINER_DOWNLOAD_SOURCE`
+提供。网关下载模式不会在失败时回退到 GitHub。
+
 常见异常：
 
 | 异常 | 含义 |
@@ -382,9 +399,9 @@ installer = BaseApiInstallMiners(
 
 ## 6. 切换 Profile
 
-`BaseApiSwitchProfile` 读取旧版 `profiles.env`、`miners.env` 和
-`client.env`，验证 pool/miner 组合，然后原子更新 `client.env` 与
-`miner.env`。
+`BaseApiSwitchProfile` 读取用户可编辑的全局字段和 pool 目标地址；
+默认矿工、支持组合、矿工专用端点和 argv 由 `baseapi_profiles.py`
+统一提供。TOML 模式原子更新 `runtime.toml`，旧 env 模式保留兼容输出。
 
 ### 6.1 切换并应用
 
@@ -503,7 +520,7 @@ result = start_miner(
 ```python
 result = start_miner(
     use_sudo=False,
-    miner_env_file="./test-config/miner.env",
+    runtime_file="./test-config/runtime.toml",
     config_dir="./test-config",
     client_ready_attempts=3,
     client_ready_delay=0.2,
@@ -539,7 +556,7 @@ print(result.miner_enabled)
 ```python
 result = stop_miner(
     use_sudo=False,
-    miner_env_file="./test-config/miner.env",
+    runtime_file="./test-config/runtime.toml",
 )
 ```
 
@@ -584,7 +601,7 @@ result = restart_miner(
 ```python
 result = restart_miner(
     use_sudo=False,
-    miner_env_file="./test-config/miner.env",
+    runtime_file="./test-config/runtime.toml",
     config_dir="./test-config",
     client_ready_attempts=3,
     client_ready_delay=0.2,
@@ -613,7 +630,7 @@ from gost_thread.base_apis.baseapi_service_control import (
 
 control = BaseApiMinerServiceControl(
     use_sudo=False,
-    miner_env_file="./test-config/miner.env",
+    runtime_file="./test-config/runtime.toml",
 )
 
 installed = control.service_exists("gost-client.service")

@@ -59,6 +59,17 @@ class ConfigStoreTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
 
+    def test_explicit_file_mode_is_used_for_non_secret_catalog(self) -> None:
+        store = ConfigStore(
+            config_file=self.root / "catalog/miners.toml",
+            backup_dir=self.backup_dir,
+            file_mode=0o644,
+        )
+        store.write({"schema_version": 1, "miners": []})
+
+        if os.name == "posix":
+            self.assertEqual(store.config_file.stat().st_mode & 0o777, 0o644)
+
     def test_missing_file_raises_store_error(self) -> None:
         with self.assertRaises(ConfigFileNotFoundError):
             self.store.read()

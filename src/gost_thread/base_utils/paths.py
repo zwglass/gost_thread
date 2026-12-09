@@ -66,6 +66,7 @@ class DirectoryKind(StrEnum):
     RUNTIME = "runtime"
     MINERS = "miners"
     DOWNLOADS = "downloads"
+    ARTIFACTS = "artifacts"
     LOCKS = "locks"
     BACKUPS = "backups"
 
@@ -140,6 +141,7 @@ class PathLayout:
         )
 
         self.downloads_dir = self.safe_join(self.cache_dir, "miners", "downloads")
+        self.artifacts_dir = self.safe_join(self.cache_dir, "miners", "artifacts")
         self.locks_dir = self.safe_join(self.state_dir, "locks")
         self.backups_dir = self.safe_join(self.state_dir, "backups")
 
@@ -171,6 +173,7 @@ class PathLayout:
             DirectoryKind.RUNTIME: self.runtime_dir,
             DirectoryKind.MINERS: self.miners_dir,
             DirectoryKind.DOWNLOADS: self.downloads_dir,
+            DirectoryKind.ARTIFACTS: self.artifacts_dir,
             DirectoryKind.LOCKS: self.locks_dir,
             DirectoryKind.BACKUPS: self.backups_dir,
         }
@@ -339,6 +342,20 @@ class PathLayout:
         if not _MINER_ID_RE.fullmatch(miner_id):
             raise PathLayoutError(f"Invalid miner id: {miner_id!r}")
         return self.safe_join(self.downloads_dir, miner_id)
+
+    def miner_artifact_dir(self, miner_id: str, digest: str) -> Path:
+        """Return the immutable cache directory for one miner artifact."""
+
+        if not _MINER_ID_RE.fullmatch(miner_id):
+            raise PathLayoutError(f"Invalid miner id: {miner_id!r}")
+        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise PathLayoutError(f"Invalid artifact digest: {digest!r}")
+        return self.safe_join(
+            self.artifacts_dir,
+            miner_id,
+            digest[:2],
+            digest,
+        )
 
     def ensure_directories(self, *, mode: int = 0o700) -> None:
         """Create all managed directories using private permissions."""
