@@ -61,6 +61,7 @@ advertised_endpoint = ""
 status_poll_seconds = 10
 signing_key = "<至少 32 字节随机主密钥>"
 allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
+allowed_gateway_sources = []
 allow_node_http = false
 ```
 
@@ -91,6 +92,10 @@ openssl rand -hex 32
 
 `api.gateway.allowed_node_hosts` 是必填的 SSRF 防护配置。支持主机名，
 可以使用 `host` 或 `host:port`；未列入的节点地址无法注册。
+
+`api.gateway.allowed_gateway_sources` 是节点端的网络层来源白名单，支持精确
+IP 和 CIDR。配置后，节点只接受本机 loopback 或列表内的直连来源地址，并且
+仍会继续验证网关 HMAC 签名。空数组表示不启用来源 IP 限制。
 
 启动：
 
@@ -195,6 +200,7 @@ use_sudo = false
 url = "https://10.0.0.20:8766"
 enrollment_code = "<与网关一致的共享引导密钥>"
 advertised_endpoint = "https://10.0.0.21:8765"
+allowed_gateway_sources = ["10.0.0.20", "10.1.0.0/24"]
 allow_node_http = false
 ```
 
@@ -409,6 +415,9 @@ X-GOST-Gateway-Signature
 - 静态 Token 不得分发给共享前端用户。
 - 主密钥、节点密钥和 OIDC 配置不得进入日志或聊天记录。
 - 节点注册地址必须设置主机白名单，防止网关代理成为 SSRF 工具。
+- 节点应设置 `allowed_gateway_sources`，并且同时保留 HMAC 签名验证。
+- 来源白名单使用直连 peer IP；如果网关前还有反向代理或负载均衡，应把代理
+  地址加入白名单，或由节点前置代理完成可信来源校验。
 - 所有 OIDC 用户共享节点权限，因此必须通过必需的 OIDC 角色控制谁可以登录。
 - 网关数据库建议放在持久化数据目录，并限制为服务用户可读写。
 - 撤销节点会阻止网关继续代理，但不会删除节点上的本地应急 Token。

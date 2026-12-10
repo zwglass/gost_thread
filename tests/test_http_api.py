@@ -384,6 +384,9 @@ class APISettingsTests(unittest.TestCase):
                     "GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS": (
                         "10.0.0.21, 10.0.0.22:8765"
                     ),
+                    "GOST_THREAD_GATEWAY_ALLOWED_SOURCES": (
+                        "10.0.0.20, 10.1.0.0/24"
+                    ),
                     "GOST_THREAD_OIDC_ISSUER": (
                         "https://id.example.com/"
                     ),
@@ -415,6 +418,10 @@ class APISettingsTests(unittest.TestCase):
             ("10.0.0.21", "10.0.0.22:8765"),
         )
         self.assertEqual(
+            settings.gateway_allowed_sources,
+            ("10.0.0.20", "10.1.0.0/24"),
+        )
+        self.assertEqual(
             settings.oidc_issuer,
             "https://id.example.com",
         )
@@ -431,6 +438,23 @@ class APISettingsTests(unittest.TestCase):
             settings.oidc_authorized_party,
             "ai-platform-web",
         )
+
+    def test_invalid_gateway_source_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(
+                ValueError,
+                "invalid gateway source IP or CIDR",
+            ):
+                APISettings.from_environment(
+                    environ={
+                        "GOST_THREAD_CONFIG_DIR": str(root / "config"),
+                        "GOST_THREAD_PROJECT_DIR": str(root / "project"),
+                        "GOST_THREAD_GATEWAY_ALLOWED_SOURCES": (
+                            "10.0.0.20,not-an-ip"
+                        ),
+                    },
+                )
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ advertised_endpoint = ""
 status_poll_seconds = 10
 signing_key = ""
 allowed_node_hosts = []
+allowed_gateway_sources = []
 allow_node_http = false
 
 [miners.update]

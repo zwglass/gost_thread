@@ -200,6 +200,35 @@ def _is_local_request(request: Request) -> bool:
         return False
 
 
+def _peer_is_loopback(request: Request) -> bool:
+    host = request.client.host if request.client is not None else ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _gateway_source_allowed(request: Request, settings: APISettings) -> bool:
+    if not settings.gateway_allowed_sources:
+        return True
+    if _peer_is_loopback(request):
+        return True
+    if request.client is None:
+        return False
+    try:
+        source = ipaddress.ip_address(
+            request.client.host.split("%", 1)[0]
+        )
+    except ValueError:
+        return False
+    return any(
+        source in ipaddress.ip_network(value, strict=False)
+        for value in settings.gateway_allowed_sources
+    )
+
+
 def _local_principal() -> AuthPrincipal:
     return AuthPrincipal(
         issuer="gost-thread",
@@ -324,6 +353,14 @@ async def _authenticate_backend(
 ) -> AuthPrincipal:
     state = _state(request)
     settings = state.settings
+    if (
+        settings.role is APIRole.NODE
+        and not _gateway_source_allowed(request, settings)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="request source is not an allowed gateway",
+        )
     token = _bearer_token(authorization)
     if settings.role is APIRole.STANDALONE:
         if settings.api_token is None:

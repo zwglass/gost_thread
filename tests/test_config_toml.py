@@ -94,6 +94,10 @@ class TomlConfigurationTests(unittest.TestCase):
                 "status_poll_seconds": 15,
                 "signing_key": "x" * 32,
                 "allowed_node_hosts": ["10.0.0.21", "10.0.0.22:8765"],
+                "allowed_gateway_sources": [
+                    "10.0.0.20",
+                    "10.1.0.0/24",
+                ],
             }
         )
         self.config_file.write_text(
@@ -130,6 +134,10 @@ class TomlConfigurationTests(unittest.TestCase):
             "https://10.0.0.21:8765",
         )
         self.assertEqual(config.api.gateway.status_poll_seconds, 15)
+        self.assertEqual(
+            config.api.gateway.allowed_gateway_sources,
+            ("10.0.0.20", "10.1.0.0/24"),
+        )
         shown = json.dumps(redact_document(config.document))
         self.assertNotIn("x" * 32, shown)
         self.assertNotIn("shared-bootstrap-key", shown)

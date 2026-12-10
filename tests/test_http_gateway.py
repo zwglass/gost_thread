@@ -813,6 +813,41 @@ class SignedNodeTests(unittest.TestCase):
             "gateway request nonce was already used",
         )
 
+    def test_node_rejects_sources_outside_gateway_allowlist(self) -> None:
+        settings = replace(
+            self.settings,
+            gateway_allowed_sources=("10.0.0.0/24",),
+        )
+        app = create_app(settings, service=self.service)
+        allowed = TestClient(app, client=("10.0.0.20", 50000))
+        denied = TestClient(app, client=("10.0.1.30", 50000))
+
+        def request_headers() -> dict[str, str]:
+            return sign_request(
+                secret="node-secret-" + "x" * 32,
+                method="GET",
+                target="/api/v1/status",
+                body=b"",
+                node_id="node-1",
+                user_identity="gateway:status",
+            ).headers
+
+        allowed_response = allowed.get(
+            "/api/v1/status",
+            headers=request_headers(),
+        )
+        denied_response = denied.get(
+            "/api/v1/status",
+            headers=request_headers(),
+        )
+
+        self.assertEqual(allowed_response.status_code, 200)
+        self.assertEqual(denied_response.status_code, 403)
+        self.assertEqual(
+            denied_response.json()["error"]["message"],
+            "request source is not an allowed gateway",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

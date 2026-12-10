@@ -367,6 +367,8 @@ HTTP API 会修改 `/etc`、矿工目录和 systemd 状态。生产部署建议�
 6. 不要把 token、钱包或密码写入访问日志。
 7. 生产环境通过 `api.cors_origins` 设置明确的前端来源白名单。
 8. 节点通过 HTTPS 和网关签名通信，只允许网关访问节点 API。
+9. 节点可通过 `api.gateway.allowed_gateway_sources` 设置直连来源 IP/CIDR
+   白名单；这是 HMAC 认证之外的第二层防护。
 
 systemd 示例：
 

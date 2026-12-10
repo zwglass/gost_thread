@@ -238,6 +238,7 @@ uv run gost-thread miners start \
 url = "https://10.0.0.20:8766"
 enrollment_code = "<共享引导密钥>"
 advertised_endpoint = "https://10.0.0.21:8765"
+allowed_gateway_sources = ["10.0.0.20"]
 ```
 
 它会先用共享引导密钥注册或刷新本机 endpoint，写入 `node-auth.toml`，然后

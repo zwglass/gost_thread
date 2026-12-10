@@ -294,6 +294,7 @@ class CliTests(unittest.TestCase):
                 {
                     "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
                     "GOST_THREAD_SCOPE": "user",
+                    "GOST_THREAD_STATE_DIR": str(self.root / "state"),
                 },
             ),
             mock.patch("uvicorn.run") as uvicorn_run,

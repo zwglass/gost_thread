@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -96,6 +97,27 @@ def _normalize_list(
     )
 
 
+def _normalize_source_networks(
+    values: str | Sequence[str],
+) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for candidate in _normalize_list(values):
+        try:
+            if "/" in candidate:
+                value = str(
+                    ipaddress.ip_network(candidate, strict=False)
+                )
+            else:
+                value = str(ipaddress.ip_address(candidate))
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid gateway source IP or CIDR: {candidate!r}"
+            ) from exc
+        if value not in normalized:
+            normalized.append(value)
+    return tuple(normalized)
+
+
 @dataclass(frozen=True, slots=True)
 class APISettings:
     """Runtime settings shared by all HTTP API requests."""
@@ -125,6 +147,7 @@ class APISettings:
     gateway_db: Path | None = None
     gateway_signing_key: str | None = None
     gateway_allowed_node_hosts: tuple[str, ...] = ()
+    gateway_allowed_sources: tuple[str, ...] = ()
     gateway_allow_node_http: bool = False
     node_id: str | None = None
     node_signing_key: str | None = None
@@ -173,6 +196,13 @@ class APISettings:
                 for host in _normalize_list(
                     self.gateway_allowed_node_hosts
                 )
+            ),
+        )
+        object.__setattr__(
+            self,
+            "gateway_allowed_sources",
+            _normalize_source_networks(
+                self.gateway_allowed_sources
             ),
         )
         if self.oidc_issuer is not None:
@@ -381,6 +411,12 @@ class APISettings:
                     "",
                 )
             ),
+            gateway_allowed_sources=_normalize_source_networks(
+                values.get(
+                    "GOST_THREAD_GATEWAY_ALLOWED_SOURCES",
+                    "",
+                )
+            ),
             gateway_allow_node_http=(
                 values.get("GOST_THREAD_GATEWAY_ALLOW_NODE_HTTP") == "1"
             ),
@@ -475,6 +511,7 @@ class APISettings:
             gateway_db=path_layout.gateway_db,
             gateway_signing_key=config.gateway.signing_key or None,
             gateway_allowed_node_hosts=config.gateway.allowed_node_hosts,
+            gateway_allowed_sources=config.gateway.allowed_gateway_sources,
             gateway_allow_node_http=config.gateway.allow_node_http,
             node_id=(
                 node_auth.node_id

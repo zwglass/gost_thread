@@ -71,6 +71,7 @@ class APIGatewayConfig:
     status_poll_seconds: float = 10.0
     signing_key: str = ""
     allowed_node_hosts: tuple[str, ...] = ()
+    allowed_gateway_sources: tuple[str, ...] = ()
     allow_node_http: bool = False
 
 
@@ -498,6 +499,15 @@ def _parse_api_config(
                     allow_empty=True,
                 )
                 if "allowed_node_hosts" in gateway
+                else ()
+            ),
+            allowed_gateway_sources=(
+                _string_list(
+                    gateway.get("allowed_gateway_sources"),
+                    f"{prefix}.gateway.allowed_gateway_sources",
+                    allow_empty=True,
+                )
+                if "allowed_gateway_sources" in gateway
                 else ()
             ),
             allow_node_http=bool(
