@@ -22,6 +22,10 @@ uv run gost-thread config show
 Profile business definitions are code-owned in
 `src/gost_thread/base_apis/baseapi_profiles.py`.
 
+The GOST client endpoints are generated from `gost.client.server`,
+`gost.client.user`, and the selected pool target. Do not configure
+`local_listen`, `local_forward`, or `remote_relay` in `config.toml`.
+
 ## Profiles
 
 ```bash
@@ -29,6 +33,7 @@ uv run gost-thread profiles list
 uv run gost-thread profiles show luckypool
 uv run gost-thread profiles validate
 uv run gost-thread profiles use luckypool --miner srbminer
+uv run gost-thread miners start --pool peryn --miner onezerominer
 ```
 
 ## Miners

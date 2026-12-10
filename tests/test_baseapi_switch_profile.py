@@ -189,7 +189,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--gpu-cclock",
-                "1470",
+                "1700",
                 "--gpu-coffset",
                 "180",
                 "--gpu-mclock",
@@ -245,7 +245,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--cclk",
-                "1470",
+                "1700",
                 "--coff",
                 "180",
                 "--mclk",
@@ -277,7 +277,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--cclk",
-                "1470",
+                "1700",
                 "--coff",
                 "180",
                 "--mclk",
@@ -309,7 +309,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--gpu-lcore",
-                "1470",
+                "1700",
                 "--gpu-core",
                 "180",
                 "--gpu-lmem",
@@ -341,7 +341,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--gpu-cclock0",
-                "1470",
+                "1700",
                 "--gpu-coffset0",
                 "180",
                 "--gpu-mclock0",
@@ -373,7 +373,7 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             result.miner_args[-6:],
             (
                 "--gpu-core-clock",
-                "1470",
+                "1700",
                 "--gpu-core-offset",
                 "180",
                 "--gpu-memory-clock",

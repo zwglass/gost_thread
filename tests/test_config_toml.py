@@ -50,7 +50,11 @@ class TomlConfigurationTests(unittest.TestCase):
         config = load_app_config(self.config_file)
         catalog = load_miner_catalog(self.miners_file)
 
-        self.assertEqual(config.default_pool, "luckypool")
+        self.assertEqual(config.default_pool, "peryn")
+        self.assertEqual(
+            config.client.server,
+            "YOUR_SERVER_IP_OR_DOMAIN:8443",
+        )
         self.assertEqual(len(config.profiles), 7)
         self.assertEqual(len(catalog.miners), 9)
         self.assertEqual(
@@ -192,6 +196,49 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertNotIn("x;d=262144", rendered)
         self.assertIn("***", rendered)
 
+    def test_generated_client_endpoint_fields_are_rejected(self) -> None:
+        for field, value in (
+            ("local_forward", "tcp://127.0.0.1:3333/pool:3333"),
+            ("remote_relay", "relay+tls://user:pass@server:8443"),
+        ):
+            with self.subTest(field=field):
+                document = tomllib.loads(
+                    self.config_file.read_text(encoding="utf-8")
+                )
+                document["gost"]["client"][field] = value
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"generated fields: {field}",
+                ):
+                    validate_app_document(document)
+
+        document = tomllib.loads(
+            self.config_file.read_text(encoding="utf-8")
+        )
+        document["profile_defaults"]["local_listen"] = (
+            "tcp://127.0.0.1:3333"
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "generated fields: local_listen",
+        ):
+            validate_app_document(document)
+
+    def test_client_server_is_required_and_must_be_host_port(self) -> None:
+        document = tomllib.loads(
+            self.config_file.read_text(encoding="utf-8")
+        )
+        del document["gost"]["client"]["server"]
+        with self.assertRaisesRegex(ValueError, "client.server must not be empty"):
+            validate_app_document(document)
+
+        document["gost"]["client"]["server"] = (
+            "relay+tls://relay.example.com:8443"
+        )
+        with self.assertRaisesRegex(ValueError, "without a URL scheme"):
+            validate_app_document(document)
+
     def test_runtime_paths_in_toml_are_rejected(self) -> None:
         document = {
             "schema_version": 1,
@@ -250,13 +297,11 @@ class TomlConfigurationTests(unittest.TestCase):
             "gost": {
                 "server": {"listen": "relay+tls://example:8443"},
                 "client": {
-                    "local_forward": "tcp://127.0.0.1:3333/pool:3333",
-                    "remote_relay": "relay+tls://example:8443",
+                    "server": "example:8443",
                 },
             },
             "profile_defaults": {
                 "default_pool": "luckypool",
-                "local_listen": "tcp://127.0.0.1:3333",
                 "worker_name": "worker",
             },
             "profiles": {
@@ -324,6 +369,33 @@ class TomlProfileSwitchTests(unittest.TestCase):
         self.assertEqual(runtime.miner_args[-2:], ("space ; $(literal)", ""))
         self.assertEqual(result.client_config_file, self.root / "config.toml")
         self.assertEqual(result.miner_config_file, self.runtime_file)
+
+    def test_switch_generates_peryn_onezerominer_endpoints(self) -> None:
+        config_before = self.root.joinpath("config.toml").read_bytes()
+        result = self.api.switch("peryn", miner="onezerominer")
+
+        runtime = load_runtime_state(self.runtime_file)
+        self.assertEqual(
+            self.root.joinpath("config.toml").read_bytes(),
+            config_before,
+        )
+        self.assertEqual(
+            result.local_forward,
+            "tcp://127.0.0.1:3333/pool.peryn.ai:3333",
+        )
+        self.assertEqual(
+            runtime.client_local_forward,
+            "tcp://127.0.0.1:3333/pool.peryn.ai:3333",
+        )
+        self.assertEqual(
+            runtime.client_remote_relay,
+            "relay+tls://gostuser:CHANGE_ME_PASSWORD@"
+            "YOUR_SERVER_IP_OR_DOMAIN:8443",
+        )
+        self.assertEqual(
+            runtime.miner_pool,
+            "tcp://127.0.0.1:3333",
+        )
 
     def test_requires_config_toml_without_env_fallback(self) -> None:
         (self.root / "config.toml").unlink()

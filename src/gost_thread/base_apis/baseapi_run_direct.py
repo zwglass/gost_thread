@@ -104,10 +104,9 @@ class BaseApiRunDirect:
         load_miner_catalog(self.miners_catalog_file)
         with tempfile.TemporaryDirectory(prefix="gost-thread-direct-") as temporary:
             selected_runtime_file = self.runtime_file
-            switched = None
             if pool is not None or not self.runtime_file.is_file():
                 selected_runtime_file = Path(temporary) / "runtime.toml"
-                switched = BaseApiSwitchProfile(
+                BaseApiSwitchProfile(
                     config_dir=self.config_dir,
                     project_dir=self.project_dir,
                     config_file=self.config_file,
@@ -130,16 +129,8 @@ class BaseApiRunDirect:
             return self._supervise(
                 config,
                 runtime,
-                local_forward=(
-                    switched.local_forward
-                    if switched is not None
-                    else runtime.client_local_forward
-                    or config.client.local_forward
-                ),
-                remote_relay=(
-                    runtime.client_remote_relay
-                    or config.client.remote_relay
-                ),
+                local_forward=runtime.client_local_forward,
+                remote_relay=runtime.client_remote_relay,
                 client_ready_attempts=client_ready_attempts,
                 client_ready_delay=client_ready_delay,
             )
@@ -155,7 +146,10 @@ class BaseApiRunDirect:
         client_ready_delay: float,
     ) -> DirectRunResult:
         if not local_forward or not remote_relay:
-            raise DirectRunError("client local_forward and remote_relay are required")
+            raise DirectRunError(
+                "runtime.toml is missing generated client endpoints; "
+                "run profiles use or miners start again"
+            )
         gost_bin = BaseApiInstallGost(
             config_dir=self.config_dir,
             project_dir=self.project_dir,

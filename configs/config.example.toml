@@ -51,14 +51,12 @@ password = "CHANGE_ME_PASSWORD"
 listen = "relay+tls://gostuser:CHANGE_ME_PASSWORD@0.0.0.0:8443"
 
 [gost.client]
+server = "YOUR_SERVER_IP_OR_DOMAIN:8443"
 user = "gostuser"
 password = "CHANGE_ME_PASSWORD"
-local_forward = "tcp://127.0.0.1:3333/pearl-ca1.luckypool.io:3360"
-remote_relay = "relay+tls://gostuser:CHANGE_ME_PASSWORD@YOUR_SERVER_IP_OR_DOMAIN:8443"
 
 [profile_defaults]
-default_pool = "luckypool"
-local_listen = "tcp://127.0.0.1:3333"
+default_pool = "peryn"
 worker_name = "rtx3090"
 wallet_address = "prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma"
 non_chain_address = "42tDL3WjX9XTnR1PUfgjUjFLndQvftqUT77PTgVjjKRMx6XSDqbYe98"

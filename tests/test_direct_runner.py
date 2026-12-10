@@ -36,10 +36,6 @@ with tempfile.TemporaryDirectory() as temporary:
         f"Path({str(args_file)!r}).write_text(repr(sys.argv[1:]))\n",
     )
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-
     gost = executable(
         root / "gost",
         "#!/usr/bin/env python3\n"
@@ -63,13 +59,11 @@ with tempfile.TemporaryDirectory() as temporary:
                         "listen": "relay+tls://example:8443",
                     },
                     "client": {
-                        "local_forward": f"tcp://127.0.0.1:{port}/pool:1234",
-                        "remote_relay": "relay+tls://example:8443",
+                        "server": "example:8443",
                     },
                 },
                 "profile_defaults": {
                     "default_pool": "luckypool",
-                    "local_listen": f"tcp://127.0.0.1:{port}",
                     "worker_name": "rtx3090",
                     "wallet_address": "wallet",
                 },
@@ -125,7 +119,7 @@ with tempfile.TemporaryDirectory() as temporary:
         "--algorithm",
         "pearlhash",
         "--pool",
-        f"127.0.0.1:{port}",
+        "127.0.0.1:3333",
         "--wallet",
         "wallet.rtx3090",
         "--password",
@@ -140,7 +134,7 @@ with tempfile.TemporaryDirectory() as temporary:
 
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", port))
+        listener.bind(("127.0.0.1", 3333))
         listener.listen()
         blocked = subprocess.run(
             command,

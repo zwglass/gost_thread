@@ -1,9 +1,7 @@
 """Safely switch the active Pearl pool/miner profile.
 
-This is the Python equivalent of ``scripts/switch_profile.sh``.  It reads the
-legacy shell environment files without executing them, validates the selected
-pool/miner pair, builds the literal miner argv, and atomically updates the
-generated ``client.env`` and ``miner.env`` runtime files.
+This module validates the selected pool/miner pair, builds the literal miner
+argv and generated GOST client endpoints, then atomically updates runtime.toml.
 """
 
 from __future__ import annotations
@@ -20,9 +18,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from gost_thread.base_utils.client_endpoints import (
+    DEFAULT_LOCAL_LISTEN_PORT,
+    ClientEndpointError,
+    build_client_endpoints,
+)
 from gost_thread.base_utils.config_store import ConfigStore
 from gost_thread.base_utils.paths import PathLayout
-from gost_thread.base_apis.baseapi_install_gost import BaseApiInstallGost
 from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
 from gost_thread.base_apis.baseapi_profiles import (
     PROFILE_SPECS,
@@ -823,15 +825,10 @@ class BaseApiSwitchProfile:
         miner_target_port = state.scalar(
             f"{pool_prefix}_{miner_prefix}_TARGET_PORT"
         )
-        local_listen = state.scalar("LOCAL_LISTEN")
         worker = state.scalar("WORKER_NAME")
         wallet = wallet or state.scalar("WALLET_ADDRESS")
         password = password or "x"
 
-        if not local_listen:
-            raise ProfileConfigError(
-                f"Missing profile_defaults.local_listen in {self.config_file}"
-            )
         if not worker:
             raise ProfileConfigError(
                 f"Missing profile_defaults.worker_name in {self.config_file}"
@@ -859,10 +856,22 @@ class BaseApiSwitchProfile:
             target_host = miner_target_host
             target_port = miner_target_port
 
-        if miner == "krig-miner":
-            local_listen = f"tcp://127.0.0.1:{target_port}"
+        try:
+            endpoints = build_client_endpoints(
+                server=app_config.client.server,
+                user=app_config.client.user,
+                password=app_config.client.password,
+                target_host=target_host,
+                target_port=target_port,
+                local_port=(
+                    int(target_port)
+                    if miner == "krig-miner"
+                    else DEFAULT_LOCAL_LISTEN_PORT
+                ),
+            )
+        except (ClientEndpointError, TypeError, ValueError) as exc:
+            raise ProfileConfigError(str(exc)) from exc
 
-        local_address = self._local_address(local_listen)
         if (
             self.restart_services
             and self._service_exists("pearl-miner.service")
@@ -877,7 +886,7 @@ class BaseApiSwitchProfile:
             state,
             miner=miner,
             pool=pool,
-            local_address=local_address,
+            local_address=endpoints.local_address,
             target_host=target_host,
             target_port=target_port,
             wallet=wallet,
@@ -886,8 +895,6 @@ class BaseApiSwitchProfile:
             extra_args=tuple(miner_args),
         )
 
-        client_values = self._toml_client_values(app_config)
-        local_forward = f"{local_listen}/{target_host}:{target_port}"
         ConfigStore(
             config_file=self.runtime_file,
             backup_dir=self.runtime_file.parent / ".backups",
@@ -895,12 +902,12 @@ class BaseApiSwitchProfile:
             runtime_document(
                 active_pool=pool,
                 active_miner=miner,
-                miner_pool=local_listen,
+                miner_pool=endpoints.local_listen,
                 miner_args=built_args,
-                client_user=client_values["GOST_USER"],
-                client_password=client_values["GOST_PASSWORD"],
-                client_local_forward=local_forward,
-                client_remote_relay=client_values["REMOTE_RELAY"],
+                client_user=app_config.client.user,
+                client_password=app_config.client.password,
+                client_local_forward=endpoints.local_forward,
+                client_remote_relay=endpoints.remote_relay,
             )
         )
 
@@ -924,7 +931,7 @@ class BaseApiSwitchProfile:
             miner=miner,
             target_host=target_host,
             target_port=target_port,
-            local_forward=local_forward,
+            local_forward=endpoints.local_forward,
             miner_bin=miner_bin,
             miner_workdir=miner_workdir,
             miner_args=built_args,
@@ -991,7 +998,6 @@ class BaseApiSwitchProfile:
         state.environment.update(
             {
                 "DEFAULT_POOL": config.default_pool,
-                "LOCAL_LISTEN": config.local_listen,
                 "WORKER_NAME": config.worker_name,
                 "WALLET_ADDRESS": config.wallet_address,
                 "NOCKCHAIN_ADDRESS": config.non_chain_address,
@@ -1014,20 +1020,6 @@ class BaseApiSwitchProfile:
                 }
             )
         return config, catalog, state
-
-    def _toml_client_values(self, config: AppConfig) -> dict[str, str]:
-        gost_bin = BaseApiInstallGost(
-            config_dir=self.config_dir,
-            project_dir=self.project_dir,
-            environ=self.environment,
-            require_root=False,
-        ).get_gost_bin_path(require_executable=False)
-        return {
-            "GOST_BIN": str(gost_bin),
-            "GOST_USER": config.client.user,
-            "GOST_PASSWORD": config.client.password,
-            "REMOTE_RELAY": config.client.remote_relay,
-        }
 
     def _apply_api_miner_paths(self, state: _EnvState) -> None:
         installer = BaseApiInstallMiners(
@@ -1236,15 +1228,6 @@ class BaseApiSwitchProfile:
                 f"No argument builder is implemented for miner: {miner}"
             ) from exc
         return tuple(argument for group in groups for argument in group)
-
-    @staticmethod
-    def _local_address(local_listen: str) -> str:
-        _, separator, local_address = local_listen.partition("://")
-        if not separator or not local_address:
-            raise ProfileConfigError(
-                f"Invalid LOCAL_LISTEN in profiles config: {local_listen}"
-            )
-        return local_address
 
     def _manage_krig_redirect(
         self,

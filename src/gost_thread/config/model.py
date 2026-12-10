@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from gost_thread.base_utils.client_endpoints import (
+    ClientEndpointError,
+    parse_server_address,
+)
+
 APP_CONFIG_SCHEMA_VERSION: Final = 1
 
 _SECRET_KEYS: Final = {
@@ -46,10 +51,9 @@ class GostServerConfig:
 
 @dataclass(frozen=True, slots=True)
 class GostClientConfig:
+    server: str = ""
     user: str = ""
     password: str = ""
-    local_forward: str = ""
-    remote_relay: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +117,6 @@ class ProfileConfig:
 class AppConfig:
     schema_version: int
     default_pool: str
-    local_listen: str
     worker_name: str
     wallet_address: str
     non_chain_address: str
@@ -211,6 +214,16 @@ def parse_app_config(
     client = _table(gost, "client", f"{label}:gost", required=True)
     _reject_path_keys(server, f"{label}:gost.server")
     _reject_path_keys(client, f"{label}:gost.client")
+    _reject_generated_fields(
+        client,
+        {"local_forward", "remote_relay"},
+        f"{label}:gost.client",
+    )
+    _reject_generated_fields(
+        defaults,
+        {"local_listen"},
+        f"{label}:profile_defaults",
+    )
     profiles_raw = _table(document, "profiles", label, required=True)
     gpus_raw = _table(document, "gpus", label, required=False)
     api_raw = _table(document, "api", label, required=False)
@@ -266,10 +279,6 @@ def parse_app_config(
     result = AppConfig(
         schema_version=APP_CONFIG_SCHEMA_VERSION,
         default_pool=default_pool,
-        local_listen=_required_str(
-            defaults.get("local_listen"),
-            f"{label}:profile_defaults.local_listen",
-        ),
         worker_name=_required_str(
             defaults.get("worker_name"),
             f"{label}:profile_defaults.worker_name",
@@ -294,18 +303,14 @@ def parse_app_config(
             ),
         ),
         client=GostClientConfig(
+            server=_required_str(
+                client.get("server"),
+                f"{label}:gost.client.server",
+            ).strip(),
             user=_optional_str(client.get("user"), f"{label}:gost.client.user"),
             password=_optional_str(
                 client.get("password"),
                 f"{label}:gost.client.password",
-            ),
-            local_forward=_required_str(
-                client.get("local_forward"),
-                f"{label}:gost.client.local_forward",
-            ),
-            remote_relay=_required_str(
-                client.get("remote_relay"),
-                f"{label}:gost.client.remote_relay",
             ),
         ),
         api=_parse_api_config(api_raw, label),
@@ -313,6 +318,13 @@ def parse_app_config(
         gpus=gpus,
         document=copy.deepcopy(dict(document)),
     )
+    try:
+        parse_server_address(
+            result.client.server,
+            label=f"{label}:gost.client.server",
+        )
+    except ClientEndpointError as exc:
+        raise ConfigValidationError(str(exc)) from exc
     return result
 
 
@@ -786,6 +798,19 @@ def _reject_path_keys(table: Mapping[str, Any], label: str) -> None:
         {"bin", "binary", "workdir", "ld_library_path", "miners_dir"},
         label,
     )
+
+
+def _reject_generated_fields(
+    table: Mapping[str, Any],
+    keys: set[str],
+    label: str,
+) -> None:
+    present = sorted(set(table) & keys)
+    if present:
+        raise ConfigValidationError(
+            f"{label} must not configure generated fields: "
+            f"{', '.join(present)}; run profiles use or miners start"
+        )
 
 
 def _table(

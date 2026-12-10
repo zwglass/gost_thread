@@ -1342,26 +1342,32 @@ def _command_services_exec(args: argparse.Namespace) -> int:
         arguments = [executable, f"-L={config.server.listen}"]
         environment = os.environ.copy()
     elif args.target == "gost-client":
+        runtime_path = _runtime_file(args)
+        if not runtime_path.is_file():
+            raise ConfigError(
+                f"Runtime state not found: {runtime_path}; "
+                "run profiles use or miners start first"
+            )
+        runtime = load_runtime_state(runtime_path)
+        if (
+            not runtime.client_local_forward
+            or not runtime.client_remote_relay
+        ):
+            raise ConfigError(
+                f"{runtime_path} is missing generated client endpoints; "
+                "run profiles use or miners start again"
+            )
         gost_bin = BaseApiInstallGost(
             config_dir=_runtime_config_dir(args),
             project_dir=_project_dir(args),
             environ=os.environ,
             require_root=False,
         ).get_gost_bin_path()
-        runtime_path = _runtime_file(args)
-        local_forward = config.client.local_forward
-        remote_relay = config.client.remote_relay
-        if runtime_path.is_file():
-            runtime = load_runtime_state(runtime_path)
-            local_forward = (
-                runtime.client_local_forward or local_forward
-            )
-            remote_relay = runtime.client_remote_relay or remote_relay
         executable = str(gost_bin)
         arguments = [
             executable,
-            f"-L={local_forward}",
-            f"-F={remote_relay}",
+            f"-L={runtime.client_local_forward}",
+            f"-F={runtime.client_remote_relay}",
         ]
         environment = os.environ.copy()
     else:

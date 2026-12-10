@@ -689,6 +689,71 @@ class CliTests(unittest.TestCase):
             "https://10.0.0.20:8766/api/v1/gateway/enroll",
         )
 
+    def test_service_exec_gost_client_uses_generated_runtime(self) -> None:
+        code, _stdout, stderr = run_cli(
+            "profiles",
+            "use",
+            "peryn",
+            "--miner",
+            "onezerominer",
+            "--no-restart",
+            "--config-dir",
+            str(self.config_dir),
+            "--json",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+
+        with (
+            mock.patch(
+                "gost_thread.cli.BaseApiInstallGost"
+            ) as installer,
+            mock.patch("gost_thread.cli.os.execvpe") as execvpe,
+        ):
+            installer.return_value.get_gost_bin_path.return_value = (
+                Path("/tmp/gost")
+            )
+            code, _stdout, stderr = run_cli(
+                "services",
+                "exec",
+                "gost-client",
+                "--config-dir",
+                str(self.config_dir),
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        executable, arguments, _environment = execvpe.call_args.args
+        self.assertEqual(executable, "/tmp/gost")
+        self.assertEqual(
+            arguments,
+            [
+                "/tmp/gost",
+                "-L=tcp://127.0.0.1:3333/pool.peryn.ai:3333",
+                "-F=relay+tls://gostuser:CHANGE_ME_PASSWORD@"
+                "YOUR_SERVER_IP_OR_DOMAIN:8443",
+            ],
+        )
+
+    def test_service_exec_gost_client_requires_runtime(self) -> None:
+        with mock.patch("gost_thread.cli.os.execvpe") as execvpe:
+            code, _stdout, stderr = run_cli(
+                "services",
+                "exec",
+                "gost-client",
+                "--config-dir",
+                str(self.config_dir),
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("Runtime state not found", stderr)
+        self.assertIn("miners start", stderr)
+        execvpe.assert_not_called()
+
     def test_service_exec_uses_runtime_toml_without_shell(self) -> None:
         code, _stdout, _stderr = run_cli(
             "profiles",

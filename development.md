@@ -339,23 +339,19 @@ password = "change-me"
 listen = "relay+tls://gostuser:change-me@0.0.0.0:8443"
 
 [gost.client]
-local_listen = "tcp://127.0.0.1:3333"
-remote_relay = "relay+tls://gostuser:change-me@server.example.com:8443"
+server = "server.example.com:8443"
+user = "gostuser"
+password = "change-me"
+
+[profile_defaults]
+default_pool = "luckypool"
+worker_name = "worker"
+wallet_address = "wallet"
+non_chain_address = ""
 
 [profiles.luckypool]
 target_host = "pearl-eu1.luckypool.io"
 target_port = 3360
-default_miner = "srbminer"
-supported_miners = ["srbminer"]
-
-[profiles.luckypool.miners.srbminer]
-args = [
-  "--disable-cpu",
-  "--algorithm", "pearlhash",
-  "--pool", "{LOCAL_ADDRESS}",
-  "--wallet", "{WALLET}.{WORKER}",
-  "--password", "x",
-]
 ```
 
 矿工定义的推荐结构：
@@ -387,9 +383,15 @@ binary_name = "lpminer"
 `miners_dir`。这些值由 `BaseApiInstallGost`、`BaseApiInstallMiners` 和
 `PathLayout` 统一解析。
 
-`config.toml` 的用户可编辑字段仅包括 `[profile_defaults]` 和代码定义
-profile 的 `target_host`/`target_port`。默认矿工、支持组合、矿工专用端点和
+`config.toml` 的用户可编辑业务字段包括 `[profile_defaults]`、代码定义
+profile 的 `target_host`/`target_port`，以及 `[gost.client]` 中用于建立
+连接的 `server`、`user`、`password`。默认矿工、支持组合、矿工专用端点和
 argv 由 `base_apis/baseapi_profiles.py` 提供。
+
+`gost.client.server`、`gost.client.user` 和 `gost.client.password` 是客户端
+连接输入。`local_listen`、`local_forward` 和 `remote_relay` 由
+`profiles use` 或 `miners start` 生成到 `runtime.toml`，不得写入
+`config.toml`。
 
 ### 6.3 配置行为
 
@@ -588,8 +590,9 @@ Environment=GOST_THREAD_SCOPE=system
 ExecStart=/opt/gost_thread/.venv/bin/gost-thread service exec gost-client
 ```
 
-服务执行子命令从 `config.toml` 读取配置，验证二进制后使用 `os.execvpe()` 启动
-目标进程。这样参数中的空格、分号和特殊字符不会再次经过 shell。
+服务执行子命令从 `runtime.toml` 读取生成后的客户端端点和 miner argv，验证
+二进制后使用 `os.execvpe()` 启动目标进程。客户端端点缺失时不会回退到
+`config.toml`。这样参数中的空格、分号和特殊字符不会再次经过 shell。
 
 部署位置仍遵守操作系统约定：
 

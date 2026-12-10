@@ -1,19 +1,24 @@
 schema_version = 1
-active_pool = "luckypool"
-active_miner = "srbminer"
+active_pool = "peryn"
+active_miner = "onezerominer"
 
 [client]
+user = "gostuser"
+password = "CHANGE_ME_PASSWORD"
+local_forward = "tcp://127.0.0.1:3333/pool.peryn.ai:3333"
+remote_relay = "relay+tls://gostuser:CHANGE_ME_PASSWORD@YOUR_SERVER_IP_OR_DOMAIN:8443"
 
 [miner]
 pool = "tcp://127.0.0.1:3333"
 args = [
-    "--disable-cpu",
-    "--algorithm",
-    "pearlhash",
+    "--algo",
+    "pearl",
     "--pool",
-    "tcp://127.0.0.1:3333",
+    "stratum+tcp://127.0.0.1:3333",
     "--wallet",
-    "prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma.rtx3090",
-    "--password",
+    "wallet",
+    "--worker",
+    "rtx3090",
+    "--pass",
     "x",
 ]
