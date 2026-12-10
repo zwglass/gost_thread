@@ -29,6 +29,8 @@ from gost_thread.base_apis.baseapi_gateway_bootstrap import (
 )
 from gost_thread.base_apis.baseapi_install_miners import (
     BaseApiInstallMiners,
+    MinerInstallPhase,
+    MinerInstallProgress,
     MinerInstallError,
 )
 from gost_thread.base_apis.baseapi_manage_services import manage_service
@@ -493,6 +495,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_absolute_path,
         help="override the systemd unit directory",
     )
+    miner_install.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable live installation progress",
+    )
     miner_install.set_defaults(handler=_command_miners_install)
 
     miner_update = miner_commands.add_parser(
@@ -510,6 +517,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--scope",
         choices=("user", "system"),
         help="select platformdirs user or system paths",
+    )
+    miner_update.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable live installation progress",
     )
     miner_update.set_defaults(handler=_command_miners_update)
 
@@ -986,6 +998,116 @@ def _command_miners_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+class _MinerProgressPrinter:
+    """Render installer progress without affecting stdout or JSON output."""
+
+    def __init__(self) -> None:
+        self._total: int | None = None
+        self._index = 0
+        self._interactive = sys.stderr.isatty()
+        self._download_line = ""
+        self._download_bucket: int | None = None
+
+    def set_total(self, total: int) -> None:
+        self._total = max(total, 1)
+
+    def __call__(self, progress: MinerInstallProgress) -> None:
+        if progress.phase is MinerInstallPhase.CHECKING:
+            self._finish_download()
+            self._index += 1
+            self._download_bucket = None
+            self._print_line(
+                f"{self._prefix(progress.miner_id)} checking"
+            )
+            return
+
+        if progress.phase is MinerInstallPhase.DOWNLOADING:
+            self._show_download(progress)
+            return
+
+        self._finish_download()
+        phase_label = {
+            MinerInstallPhase.RESOLVING: (
+                progress.message or "resolving release"
+            ),
+            MinerInstallPhase.VERIFYING: (
+                progress.message or "verifying download"
+            ),
+            MinerInstallPhase.INSTALLING: (
+                progress.message or "installing"
+            ),
+            MinerInstallPhase.COMPLETED: (
+                progress.message or "completed"
+            ),
+            MinerInstallPhase.FAILED: (
+                progress.message or "failed"
+            ),
+        }.get(progress.phase)
+        if phase_label:
+            self._print_line(
+                f"{self._prefix(progress.miner_id)} {phase_label}"
+            )
+
+    def _prefix(self, miner_id: str) -> str:
+        total = "?" if self._total is None else str(self._total)
+        return f"[{max(self._index, 1)}/{total}] {miner_id}:"
+
+    def _show_download(self, progress: MinerInstallProgress) -> None:
+        if progress.total_bytes is not None and progress.total_bytes > 0:
+            percent = min(
+                100,
+                int(progress.downloaded_bytes * 100 / progress.total_bytes),
+            )
+            details = (
+                f"{_format_bytes(progress.downloaded_bytes)} / "
+                f"{_format_bytes(progress.total_bytes)} ({percent}%)"
+            )
+            bucket = percent // 25
+        else:
+            details = (
+                f"{_format_bytes(progress.downloaded_bytes)} downloaded"
+            )
+            bucket = progress.downloaded_bytes // (16 * 1024 * 1024)
+        if progress.attempt > 1:
+            details += f" (attempt {progress.attempt})"
+        line = f"{self._prefix(progress.miner_id)} downloading {details}"
+
+        if self._interactive:
+            padding = max(0, len(self._download_line) - len(line))
+            print(
+                f"\r{line}{' ' * padding}",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._download_line = line
+            return
+        if self._download_bucket != bucket:
+            print(line, file=sys.stderr, flush=True)
+            self._download_bucket = bucket
+
+    def _finish_download(self) -> None:
+        if self._interactive and self._download_line:
+            print(file=sys.stderr, flush=True)
+        self._download_line = ""
+        self._download_bucket = None
+
+    @staticmethod
+    def _print_line(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+
 def _run_miner_install(
     args: argparse.Namespace,
     *,
@@ -993,15 +1115,26 @@ def _run_miner_install(
     install_service: bool = False,
 ) -> int:
     selected = _selected_miners(args)
+    progress_printer: _MinerProgressPrinter | None = None
+    progress_callback = None
+    if not _wants_json(args) and not getattr(args, "no_progress", False):
+        progress_printer = _MinerProgressPrinter()
+        progress_callback = progress_printer
     installer = BaseApiInstallMiners(
         layout=_miners_layout(args),
         timeout=_timeout(args, 30.0),
+        progress_callback=progress_callback,
     )
-    results = installer.install_miners(selected, update=update)
+    selected_miners = installer.miner_ids if selected is None else selected
+    if progress_printer is not None:
+        progress_printer.set_total(len(selected_miners))
+    results = installer.install_miners(selected_miners, update=update)
     data = [result.to_dict() for result in results]
     succeeded = all(result.succeeded for result in results)
     service_data: dict[str, Any] | None = None
     if succeeded and install_service:
+        if progress_printer is not None:
+            print("Installing and enabling systemd service...", file=sys.stderr)
         service_data = installer.install_service(
             config_dir=_runtime_config_dir(args),
             systemd_dir=args.systemd_dir or Path("/etc/systemd/system"),

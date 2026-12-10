@@ -16,6 +16,12 @@ from unittest import mock
 
 import tomli_w
 
+from gost_thread.base_apis.baseapi_install_miners import (
+    MinerInstallPhase,
+    MinerInstallProgress,
+    MinerInstallResult,
+    MinerInstallStatus,
+)
 from gost_thread.base_apis.baseapi_status import (
     DEFAULT_SERVICE_NAMES,
     MiningStatus,
@@ -143,6 +149,103 @@ class CliTests(unittest.TestCase):
             str(miners_dir.resolve()),
         )
         self.assertFalse(payload["data"]["miners"][0]["executable"])
+
+    def test_miners_install_reports_progress_to_stderr(self) -> None:
+        result = MinerInstallResult(
+            miner_id="alpha-miner",
+            status=MinerInstallStatus.INSTALLED,
+            path=self.root / "miners/alpha-miner/alpha-miner",
+            version="fixed",
+            message="Installed alpha-miner",
+        )
+        installer = mock.Mock()
+        installer.miner_ids = ("alpha-miner",)
+        installer.install_miners.return_value = (result,)
+
+        def install_miners(
+            _miner_ids: tuple[str, ...],
+            *,
+            update: bool,
+        ) -> tuple[MinerInstallResult, ...]:
+            self.assertFalse(update)
+            callback = installer_class.call_args.kwargs["progress_callback"]
+            self.assertIsNotNone(callback)
+            for event in (
+                MinerInstallProgress(
+                    miner_id="alpha-miner",
+                    phase=MinerInstallPhase.CHECKING,
+                ),
+                MinerInstallProgress(
+                    miner_id="alpha-miner",
+                    phase=MinerInstallPhase.DOWNLOADING,
+                    downloaded_bytes=50,
+                    total_bytes=100,
+                ),
+                MinerInstallProgress(
+                    miner_id="alpha-miner",
+                    phase=MinerInstallPhase.VERIFYING,
+                ),
+                MinerInstallProgress(
+                    miner_id="alpha-miner",
+                    phase=MinerInstallPhase.COMPLETED,
+                    message="Installed alpha-miner",
+                ),
+            ):
+                callback(event)
+            return (result,)
+
+        with mock.patch(
+            "gost_thread.cli.BaseApiInstallMiners",
+            return_value=installer,
+        ) as installer_class:
+            installer.install_miners.side_effect = install_miners
+            code, stdout, stderr = run_cli(
+                "miners",
+                "install",
+                "alpha-miner",
+                *self.common(),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("MINER", stdout)
+        self.assertIn("Installed alpha-miner", stderr)
+        self.assertIn("[1/1] alpha-miner: checking", stderr)
+        self.assertIn("50 B / 100 B (50%)", stderr)
+        self.assertIn("verifying download", stderr)
+        installer.install_miners.assert_called_once_with(
+            ("alpha-miner",),
+            update=False,
+        )
+
+    def test_miners_install_json_does_not_request_progress(self) -> None:
+        result = MinerInstallResult(
+            miner_id="alpha-miner",
+            status=MinerInstallStatus.UNCHANGED,
+            path=self.root / "miners/alpha-miner/alpha-miner",
+        )
+        installer = mock.Mock()
+        installer.miner_ids = ("alpha-miner",)
+        installer.install_miners.return_value = (result,)
+
+        with mock.patch(
+            "gost_thread.cli.BaseApiInstallMiners",
+            return_value=installer,
+        ) as installer_class:
+            code, stdout, stderr = run_cli(
+                "miners",
+                "install",
+                "alpha-miner",
+                "--json",
+                *self.common(),
+            )
+
+        payload = json.loads(stdout)
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(stderr, "")
+        self.assertIsNone(
+            installer_class.call_args.kwargs["progress_callback"]
+        )
 
     def test_profile_use_json_does_not_expose_miner_arguments(self) -> None:
         result = ProfileSwitchResult(

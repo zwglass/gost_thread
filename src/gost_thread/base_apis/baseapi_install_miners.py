@@ -111,6 +111,33 @@ class MinerInstallStatus(StrEnum):
     FAILED = "failed"
 
 
+class MinerInstallPhase(StrEnum):
+    """Observable stages of a miner installation."""
+
+    CHECKING = "checking"
+    RESOLVING = "resolving"
+    DOWNLOADING = "downloading"
+    VERIFYING = "verifying"
+    INSTALLING = "installing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class MinerInstallProgress:
+    """One progress update emitted by a miner installation."""
+
+    miner_id: str
+    phase: MinerInstallPhase
+    message: str = ""
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    attempt: int = 1
+
+
+MinerProgressCallback = Callable[[MinerInstallProgress], None]
+
+
 @dataclass(frozen=True, slots=True)
 class MinerSpec:
     """Built-in metadata required to install one miner."""
@@ -345,6 +372,7 @@ class BaseApiInstallMiners:
         node_id: str | None = None,
         node_signing_key: str | None = None,
         environ: Mapping[str, str] | None = None,
+        progress_callback: MinerProgressCallback | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
@@ -459,6 +487,7 @@ class BaseApiInstallMiners:
             self._miner_specs = dict(_MINER_BY_ID)
         self.miner_ids = tuple(self._miner_specs)
         self._opener = opener
+        self._progress_callback = progress_callback
 
     @property
     def miners_dir(self) -> Path:
@@ -604,27 +633,43 @@ class BaseApiInstallMiners:
     ) -> tuple[MinerInstallResult, ...]:
         """Install several miners, collecting failures without stopping early."""
 
-        selected = MINER_IDS if miner_ids is None else tuple(miner_ids)
+        selected = self.miner_ids if miner_ids is None else tuple(miner_ids)
         if not selected:
             raise ValueError("miner_ids must contain at least one miner")
 
         results: list[MinerInstallResult] = []
         for miner_id in selected:
+            self._notify_progress(
+                miner_id,
+                MinerInstallPhase.CHECKING,
+                message="checking installation",
+            )
             try:
-                results.append(self.install_miner(miner_id, update=update))
+                result = self.install_miner(miner_id, update=update)
             except MinerInstallError as exc:
                 try:
                     path = self.get_miner_path(miner_id, require_installed=False)
                 except MinerInstallError:
                     path = self.miners_dir
-                results.append(
-                    MinerInstallResult(
-                        miner_id=miner_id,
-                        status=MinerInstallStatus.FAILED,
-                        path=path,
-                        message=f"Installation failed for {miner_id}",
-                        error=str(exc),
-                    )
+                result = MinerInstallResult(
+                    miner_id=miner_id,
+                    status=MinerInstallStatus.FAILED,
+                    path=path,
+                    message=f"Installation failed for {miner_id}",
+                    error=str(exc),
+                )
+            results.append(result)
+            if result.succeeded:
+                self._notify_progress(
+                    miner_id,
+                    MinerInstallPhase.COMPLETED,
+                    message=result.message,
+                )
+            else:
+                self._notify_progress(
+                    miner_id,
+                    MinerInstallPhase.FAILED,
+                    message=result.error or result.message,
                 )
         return tuple(results)
 
@@ -729,10 +774,15 @@ class BaseApiInstallMiners:
                 self._download_file(
                     selected.url,
                     downloaded,
+                    miner_id=miner_id,
                     label=f"{miner_id} ({selected.name})",
                     gateway_api=selected.gateway_api,
                 )
-                self._verify_digest(downloaded, selected.digest)
+                self._verify_digest(
+                    downloaded,
+                    selected.digest,
+                    miner_id=miner_id,
+                )
                 digest = self._sha256_file(downloaded)
                 destination = self.layout.miner_artifact_dir(miner_id, digest)
                 destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -886,6 +936,11 @@ class BaseApiInstallMiners:
         requested_name: str | None,
         force_github: bool = False,
     ) -> tuple[Mapping[str, Any], _SelectedAsset]:
+        self._notify_progress(
+            spec.miner_id,
+            MinerInstallPhase.RESOLVING,
+            message="resolving latest Release",
+        )
         if not force_github and self.download_source is MinerDownloadSource.GATEWAY:
             return self._gateway_github_asset(
                 spec,
@@ -1098,10 +1153,21 @@ class BaseApiInstallMiners:
             self._download_file(
                 url,
                 downloaded,
+                miner_id=spec.miner_id,
                 label=f"{spec.miner_id} ({asset_name})",
                 gateway_api=gateway_api,
             )
-            self._verify_digest(downloaded, digest)
+            self._verify_digest(
+                downloaded,
+                digest,
+                miner_id=spec.miner_id,
+            )
+            self._notify_progress(
+                spec.miner_id,
+                MinerInstallPhase.INSTALLING,
+                message="installing downloaded payload",
+                downloaded_bytes=downloaded.stat().st_size,
+            )
 
             if spec.install_type is MinerInstallType.BINARY:
                 return self._install_binary_payload(
@@ -1256,22 +1322,61 @@ class BaseApiInstallMiners:
         url: str,
         destination: Path,
         *,
+        miner_id: str,
         label: str,
         gateway_api: bool = False,
     ) -> None:
         errors: list[str] = []
+        self._notify_progress(
+            miner_id,
+            MinerInstallPhase.DOWNLOADING,
+            message=label,
+        )
         for attempt in range(1, self.retries + 1):
+            downloaded_bytes = 0
+            last_update = 0.0
             try:
                 with self._open(
                     url,
                     gateway_api=gateway_api,
                 ) as response, destination.open("wb") as output:
-                    shutil.copyfileobj(
-                        response,
-                        output,
-                        length=DOWNLOAD_CHUNK_SIZE,
+                    total_bytes = self._response_content_length(response)
+                    self._notify_progress(
+                        miner_id,
+                        MinerInstallPhase.DOWNLOADING,
+                        message=label,
+                        total_bytes=total_bytes,
+                        attempt=attempt,
                     )
+                    while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
+                        output.write(chunk)
+                        downloaded_bytes += len(chunk)
+                        now = time.monotonic()
+                        if (
+                            now - last_update >= 0.25
+                            or (
+                                total_bytes is not None
+                                and downloaded_bytes >= total_bytes
+                            )
+                        ):
+                            self._notify_progress(
+                                miner_id,
+                                MinerInstallPhase.DOWNLOADING,
+                                message=label,
+                                downloaded_bytes=downloaded_bytes,
+                                total_bytes=total_bytes,
+                                attempt=attempt,
+                            )
+                            last_update = now
                 if destination.is_file() and destination.stat().st_size > 0:
+                    self._notify_progress(
+                        miner_id,
+                        MinerInstallPhase.DOWNLOADING,
+                        message=label,
+                        downloaded_bytes=downloaded_bytes,
+                        total_bytes=total_bytes,
+                        attempt=attempt,
+                    )
                     return
                 errors.append("downloaded file is empty")
             except (HTTPError, URLError, TimeoutError, OSError) as exc:
@@ -1527,13 +1632,25 @@ class BaseApiInstallMiners:
             ) from exc
         return hasher.hexdigest()
 
-    def _verify_digest(self, downloaded: Path, digest: str) -> None:
+    def _verify_digest(
+        self,
+        downloaded: Path,
+        digest: str,
+        *,
+        miner_id: str,
+    ) -> None:
         if not digest:
             return
         if not digest.startswith("sha256:"):
             raise MinerDigestError(
                 f"Unsupported asset digest for {downloaded.name}: {digest}"
             )
+        self._notify_progress(
+            miner_id,
+            MinerInstallPhase.VERIFYING,
+            message="verifying SHA-256",
+            downloaded_bytes=downloaded.stat().st_size,
+        )
         expected = digest.removeprefix("sha256:")
         actual = self._sha256_file(downloaded)
         if not hmac.compare_digest(actual, expected):
@@ -1541,6 +1658,44 @@ class BaseApiInstallMiners:
                 f"SHA-256 mismatch for {downloaded.name}: "
                 f"expected {expected}, got {actual}"
             )
+
+    def _notify_progress(
+        self,
+        miner_id: str,
+        phase: MinerInstallPhase,
+        *,
+        message: str = "",
+        downloaded_bytes: int = 0,
+        total_bytes: int | None = None,
+        attempt: int = 1,
+    ) -> None:
+        callback = self._progress_callback
+        if callback is None:
+            return
+        callback(
+            MinerInstallProgress(
+                miner_id=miner_id,
+                phase=phase,
+                message=message,
+                downloaded_bytes=downloaded_bytes,
+                total_bytes=total_bytes,
+                attempt=attempt,
+            )
+        )
+
+    @staticmethod
+    def _response_content_length(response: Any) -> int | None:
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return None
+        value = headers.get("Content-Length")
+        if value is None:
+            return None
+        try:
+            length = int(value)
+        except (TypeError, ValueError):
+            return None
+        return length if length >= 0 else None
 
     @staticmethod
     def _is_executable(path: Path) -> bool:

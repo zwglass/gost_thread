@@ -22,6 +22,7 @@ from gost_thread.base_apis.baseapi_install_miners import (
     MinerDownloadError,
     MinerDownloadSource,
     MinerDigestError,
+    MinerInstallPhase,
     MinerInstallStatus,
     MinerNotInstalledError,
     get_miner_path,
@@ -36,6 +37,15 @@ from gost_thread.base_utils.paths import PathLayout
 
 
 class FakeResponse(io.BytesIO):
+    def __init__(
+        self,
+        payload: bytes,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(payload)
+        self.headers = headers or {}
+
     def __enter__(self) -> FakeResponse:
         return self
 
@@ -96,6 +106,42 @@ class BaseApiInstallMinersTests(unittest.TestCase):
             True,
         )
         self.assertEqual(installer.get_miner_path("alpha-miner"), expected)
+
+    def test_reports_download_and_installation_progress(self) -> None:
+        payload = b"#!/bin/sh\necho progress\n"
+        events = []
+
+        def opener(_request: Any, *, timeout: float) -> FakeResponse:
+            self.assertGreater(timeout, 0)
+            return FakeResponse(
+                payload,
+                headers={"Content-Length": str(len(payload))},
+            )
+
+        installer = BaseApiInstallMiners(
+            layout=self.layout,
+            opener=opener,
+            retry_delay=0,
+            progress_callback=events.append,
+        )
+
+        results = installer.install_miners(["alpha-miner"])
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(events[0].phase, MinerInstallPhase.CHECKING)
+        self.assertEqual(events[-1].phase, MinerInstallPhase.COMPLETED)
+        download_events = [
+            event
+            for event in events
+            if event.phase is MinerInstallPhase.DOWNLOADING
+        ]
+        self.assertTrue(download_events)
+        self.assertEqual(download_events[-1].downloaded_bytes, len(payload))
+        self.assertEqual(download_events[-1].total_bytes, len(payload))
+        self.assertIn(
+            MinerInstallPhase.INSTALLING,
+            {event.phase for event in events},
+        )
 
     def test_existing_github_miner_is_unchanged_without_update(self) -> None:
         expected = self.layout.miner_binary("srbminer", "SRBMiner-MULTI")
