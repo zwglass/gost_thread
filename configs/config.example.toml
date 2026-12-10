@@ -69,6 +69,6 @@ core_clock_offset = 220
 memory_clock = 405
 
 [gpus.rtx5070ti]
-lock_core_clock = 2527
+lock_core_clock = 2550
 core_clock_offset = 220
 memory_clock = 810
