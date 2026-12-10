@@ -29,7 +29,6 @@ from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
 from gost_thread.base_apis.baseapi_profiles import (
     PROFILE_SPECS,
     get_miner_gpu_arguments,
-    validate_profile_miners,
     validate_profile_names,
 )
 from gost_thread.config import (
@@ -623,7 +622,10 @@ class BaseApiSwitchProfile:
         self.runtime_file = Path(
             runtime_file
             if runtime_file is not None
-            else selected_config_dir / "runtime.toml"
+            else PathLayout(
+                scope=environment.get("GOST_THREAD_SCOPE", "user"),
+                config_dir=selected_config_dir.resolve(strict=False),
+            ).runtime_state_file
         )
         self.environment = environment
         self.restart_services = (
@@ -989,9 +991,6 @@ class BaseApiSwitchProfile:
             config = load_app_config(self.config_file)
             catalog = load_miner_catalog(self.miners_catalog_file)
             validate_profile_names(dict(config.profiles))
-            validate_profile_miners(
-                {miner.miner_id for miner in catalog.miners}
-            )
         except (ConfigError, ValueError) as exc:
             raise ProfileConfigError(str(exc)) from exc
         state = _EnvState.from_environment(self.environment)

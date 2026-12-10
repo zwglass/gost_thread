@@ -383,19 +383,3 @@ def validate_profile_names(names: object) -> None:
             "Unknown code-defined profiles: " + ", ".join(unknown)
         )
 
-
-def validate_profile_miners(registered_miners: set[str]) -> None:
-    """Ensure the miner catalog contains every code-required miner."""
-
-    required = {
-        miner
-        for spec in PROFILE_SPECS.values()
-        for miner in spec.supported_miners
-    }
-    missing = sorted(required - registered_miners)
-    if missing:
-        raise ValueError(
-            "Miner catalog is missing code-required miners: "
-            + ", ".join(missing)
-        )
-

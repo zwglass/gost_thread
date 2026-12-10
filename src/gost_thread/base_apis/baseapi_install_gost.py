@@ -1,9 +1,8 @@
 """Install GOST runtime configuration and systemd services.
 
-This is the Python equivalent of ``scripts/install_gost.sh``. It resolves the
-GOST executable through an explicit API argument, ``PATH``, or the default
-system location, preserves existing installed configs, and optionally installs
-and enables the GOST systemd units.
+The installer resolves the GOST executable through an explicit API argument,
+``PATH``, or the default system location. It preserves existing installed
+TOML configs and optionally installs and enables the GOST systemd units.
 """
 
 from __future__ import annotations
@@ -33,12 +32,8 @@ DEFAULT_CONFIG_DIRECTORY_MODE: Final = 0o755
 DEFAULT_CONFIG_FILE_MODE: Final = 0o644
 DEFAULT_GOST_BIN: Final = Path("/usr/local/bin/gost")
 
-CONFIG_FILE_NAMES: Final = ("server.env", "client.env")
+CONFIG_FILE_NAMES: Final = ("config.toml", "miners.toml")
 GOST_SERVICE_NAMES: Final = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
-_SERVICE_FILE_NAMES: Final = {
-    GOST_SERVER_SERVICE: "gost-server.service",
-    GOST_CLIENT_SERVICE: "gost-client.service",
-}
 _TOML_SERVICE_FILE_NAMES: Final = {
     GOST_SERVER_SERVICE: "gost-server.toml.service",
     GOST_CLIENT_SERVICE: "gost-client.toml.service",
@@ -150,8 +145,12 @@ def _default_project_dir(environment: Mapping[str, str]) -> Path:
         if candidate is None:
             continue
         if (
-            (candidate / "configs/server.env").is_file()
-            and (candidate / "systemd/gost-server.service").is_file()
+            (candidate / "configs").is_dir()
+            and (candidate / "systemd/gost-server.toml.service").is_file()
+            and (
+                (candidate / "configs/config.toml").is_file()
+                or (candidate / "configs/config.example.toml").is_file()
+            )
         ):
             return candidate
     return Path(__file__).resolve().parents[3]
@@ -362,7 +361,10 @@ class BaseApiInstallGost:
         if installed.is_file():
             return installed
 
-        template = self.template_dir / name
+        if name == "config.toml":
+            template = self.toml_template_file
+        else:
+            template = self.toml_miners_template_file
         if template.is_file():
             return template
 
@@ -424,45 +426,32 @@ class BaseApiInstallGost:
             mode=DEFAULT_CONFIG_DIRECTORY_MODE,
             exist_ok=True,
         )
-        if (
-            self.toml_config_file.is_file()
-            or self.toml_template_file.is_file()
-        ):
-            installed: list[Path] = []
-            preserved: list[Path] = []
-            for source, destination, mode in (
-                (
-                    self.toml_template_file,
-                    self.toml_config_file,
-                    0o600,
-                ),
-                (
-                    self.toml_miners_template_file,
-                    self.toml_miners_file,
-                    0o644,
-                ),
-            ):
-                if destination.is_file():
-                    preserved.append(destination)
-                elif source.is_file():
-                    _install_bytes(source, destination, mode=mode)
-                    installed.append(destination)
-            return tuple(installed), tuple(preserved)
-
         installed: list[Path] = []
         preserved: list[Path] = []
 
-        for name in CONFIG_FILE_NAMES:
-            destination = self.config_dir / name
+        for source, destination, mode in (
+            (
+                self.toml_template_file,
+                self.toml_config_file,
+                0o600,
+            ),
+            (
+                self.toml_miners_template_file,
+                self.toml_miners_file,
+                0o644,
+            ),
+        ):
             if destination.is_file():
                 preserved.append(destination)
                 continue
-
-            source = self.template_dir / name
+            if not source.is_file():
+                raise GostConfigError(
+                    f"Missing TOML configuration template: {source}"
+                )
             _install_bytes(
                 source,
                 destination,
-                mode=DEFAULT_CONFIG_FILE_MODE,
+                mode=mode,
             )
             installed.append(destination)
 
@@ -555,40 +544,26 @@ class BaseApiInstallGost:
             exist_ok=True,
         )
         for service in GOST_SERVICE_NAMES:
-            if self._uses_toml_config():
-                name = _TOML_SERVICE_FILE_NAMES[service]
-                source = self.systemd_template_dir / name
-                try:
-                    content = source.read_text(encoding="utf-8")
-                except OSError as exc:
-                    raise GostSystemdError(
-                        f"Unable to read systemd template {source}: {exc}"
-                    ) from exc
-                content = content.replace(
-                    "@PYTHON@",
-                    sys.executable,
-                ).replace(
-                    "@CONFIG_DIR@",
-                    str(self.config_dir),
-                )
-                _install_text(
-                    content,
-                    self.systemd_dir / service,
-                    mode=DEFAULT_CONFIG_FILE_MODE,
-                )
-            else:
-                name = _SERVICE_FILE_NAMES[service]
-                _install_bytes(
-                    self.systemd_template_dir / name,
-                    self.systemd_dir / name,
-                    mode=DEFAULT_CONFIG_FILE_MODE,
-                )
-
-    def _uses_toml_config(self) -> bool:
-        return (
-            self.toml_config_file.is_file()
-            or self.toml_template_file.is_file()
-        )
+            name = _TOML_SERVICE_FILE_NAMES[service]
+            source = self.systemd_template_dir / name
+            try:
+                content = source.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise GostSystemdError(
+                    f"Unable to read systemd template {source}: {exc}"
+                ) from exc
+            content = content.replace(
+                "@PYTHON@",
+                sys.executable,
+            ).replace(
+                "@CONFIG_DIR@",
+                str(self.config_dir),
+            )
+            _install_text(
+                content,
+                self.systemd_dir / service,
+                mode=DEFAULT_CONFIG_FILE_MODE,
+            )
 
     def _run_systemctl(
         self,
@@ -714,7 +689,7 @@ def get_gost_bin_path(
     environ: Mapping[str, str] | None = None,
     gost_bin: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """Return the common ``GOST_BIN`` path from effective configs."""
+    """Return the resolved GOST executable path."""
 
     installer = BaseApiInstallGost(
         config_dir=config_dir,
@@ -736,7 +711,7 @@ def get_gost_bin_path_info(
     environ: Mapping[str, str] | None = None,
     gost_bin: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Return the effective ``GOST_BIN`` path and its config sources."""
+    """Return the resolved GOST executable path and source."""
 
     installer = BaseApiInstallGost(
         config_dir=config_dir,

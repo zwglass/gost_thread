@@ -18,7 +18,8 @@ uv run python -m gost_thread --help
 
 ```text
 --json                 输出 JSON 信封
---config-dir PATH      覆盖 config.toml、miners.toml 所在目录（api serve 除外）
+--config-dir PATH      覆盖 config.toml、miners.toml 和 runtime.toml 所在目录
+                       （api serve 除外）
 --project-dir PATH     覆盖包含 configs/、systemd/ 的项目目录
 --systemctl COMMAND    覆盖 systemctl 命令
 --timeout SECONDS      覆盖本次操作超时
@@ -27,9 +28,9 @@ uv run python -m gost_thread --help
 
 ## 配置要求
 
-Python 运行时只读取 `config.toml`、`miners.toml` 和生成的
-`runtime.toml`。`config.toml` 缺失时直接报错，不会回退读取
-`profiles.env` 或 `client.env`：
+Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
+`miners start` 动态生成的 `runtime.toml`。`config.toml` 缺失时直接报错，
+不会读取其它旧格式配置文件：
 
 ```bash
 .venv/bin/gost-thread config validate
@@ -43,6 +44,15 @@ Python 运行时只读取 `config.toml`、`miners.toml` 和生成的
 `BaseApiInstallGost` 解析，矿工路径和工作目录由
 `BaseApiInstallMiners.get_miner_path()` / `get_miner_workdir()` 根据
 `PathLayout` 派生。
+
+`runtime.toml` 是生成文件，不是用户维护的输入。它使用
+`PathLayout.runtime_state_file`，位于当前选定的配置目录；仓库内运行通常为
+`configs/runtime.toml`。
+`active_pool` 和 `active_miner` 取自 `miners start --pool ... --miner ...`
+参数；生成的 `[client]` endpoint 来自 `config.toml` 的 `[gost.client]`，
+`[miner]` pool 和 argv 来自选中的 `[profiles.<pool>]` 及
+`[profile_defaults]`。部署时显式传入 `--config-dir /etc/gost-thread`，
+runtime 文件即生成在 `/etc/gost-thread/runtime.toml`。
 
 ## 前台运行
 
@@ -255,12 +265,46 @@ uv run gost-thread miners stop
 
 ## 5. GOST services
 
-安装 GOST 配置和 systemd unit：
+`services install` 只安装项目配置和 systemd unit，不会下载或安装 GOST 主程序
+`gost_bin`。GOST 是外部前置依赖，默认查找 `/usr/local/bin/gost`；如果它不存在
+或不可执行，命令会在写入系统目录前报错：
+
+```text
+gost is not installed or is not executable at /usr/local/bin/gost.
+```
+
+首次部署时，先使用 GOST 官方安装脚本安装到系统路径：
 
 ```bash
-sudo uv run gost-thread services install --role client
-sudo uv run gost-thread services install --role server
-sudo uv run gost-thread services install --role both
+curl -fsSL https://github.com/go-gost/gost/raw/master/install.sh \
+  | sudo bash -s -- \
+      --install \
+      --prefix /usr/local
+```
+
+不要把上述命令写成 `sudo bash <(curl ...)`。`sudo` 可能关闭进程替换生成的
+`/dev/fd/*` 文件描述符，导致 bash 报错 `No such file or directory`。
+
+确认 GOST 已安装且可以执行：
+
+```bash
+/usr/local/bin/gost -V
+```
+
+然后安装 GOST 配置和 systemd unit：
+
+```bash
+sudo "$PWD/.venv/bin/gost-thread" services install --role client
+sudo "$PWD/.venv/bin/gost-thread" services install --role server
+sudo "$PWD/.venv/bin/gost-thread" services install --role both
+```
+
+直接调用 `.venv/bin/gost-thread` 可以避免 `sudo` 的 `secure_path` 找不到用户目录
+中的 `uv`。`services install` 会启用对应服务，但不会立即启动服务；需要现在启动时
+执行：
+
+```bash
+sudo systemctl restart gost-client
 ```
 
 只安装配置，不安装 systemd：
@@ -327,8 +371,10 @@ Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 
 ## 7. 开发与部署路径
 
-在 Git 工作树中，`profiles`、`miners start/stop` 默认使用项目 `configs/`
-目录。部署时建议始终显式指定：
+在 Git 工作树中，`profiles`、`miners start` 默认从项目 `configs/` 读取
+`config.toml` 和 `miners.toml`；生成的 `runtime.toml` 也写入
+`PathLayout.runtime_state_file`（默认与配置目录相同）。部署时应始终显式
+指定同一配置目录，使静态配置和 runtime 状态保持一致：
 
 ```bash
 sudo .venv/bin/gost-thread profiles list \

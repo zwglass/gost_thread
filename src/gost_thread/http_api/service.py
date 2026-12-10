@@ -96,7 +96,7 @@ class HTTPAPIService:
         )
         try:
             runtime = load_runtime_state(
-                self.settings.config_dir / "runtime.toml"
+                self.settings.runtime_file(self.environment)
             )
         except ConfigError:
             runtime = None
@@ -118,6 +118,7 @@ class HTTPAPIService:
         return BaseApiSwitchProfile(
             config_dir=self.settings.config_dir,
             project_dir=self.settings.project_dir,
+            runtime_file=self.settings.runtime_file(self.environment),
             restart_services=restart_services,
             systemctl_command=self.settings.systemctl_command,
             environ=self.environment,
@@ -234,7 +235,7 @@ class HTTPAPIService:
             miner_args=miner_args,
             systemctl_command=self.settings.systemctl_command,
             use_sudo=self.settings.use_sudo,
-            runtime_file=self.settings.config_dir / "runtime.toml",
+            runtime_file=self.settings.runtime_file(self.environment),
             config_dir=self.settings.config_dir,
             timeout=min(self.settings.timeout, 30.0),
         )
@@ -260,7 +261,7 @@ class HTTPAPIService:
             miner_args=miner_args,
             systemctl_command=self.settings.systemctl_command,
             use_sudo=self.settings.use_sudo,
-            runtime_file=self.settings.config_dir / "runtime.toml",
+            runtime_file=self.settings.runtime_file(self.environment),
             config_dir=self.settings.config_dir,
             timeout=min(self.settings.timeout, 30.0),
         )

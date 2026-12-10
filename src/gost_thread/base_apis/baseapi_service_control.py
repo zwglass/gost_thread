@@ -25,9 +25,9 @@ from gost_thread.base_apis.baseapi_status import (
     ServiceStatus,
     query_service_status,
 )
+from gost_thread.base_utils.paths import PathLayout
 from gost_thread.config import ConfigError, load_runtime_state
 
-DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 DEFAULT_TIMEOUT_SECONDS: Final = 5.0
 DEFAULT_CLIENT_READY_ATTEMPTS: Final = 10
 DEFAULT_CLIENT_READY_DELAY_SECONDS: Final = 1.0
@@ -150,10 +150,7 @@ def _default_use_sudo() -> bool:
 
 
 def _default_runtime_file() -> Path:
-    config_dir = Path(
-        os.environ.get("GOST_THREAD_CONFIG_DIR", str(DEFAULT_CONFIG_DIR))
-    )
-    return config_dir / "runtime.toml"
+    return PathLayout.from_environment().runtime_state_file
 
 
 def validate_service_name(service_name: str) -> str:

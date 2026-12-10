@@ -314,6 +314,7 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                         if self.profile_config_dir is not None
                         else self.runtime_file.parent
                     ),
+                    runtime_file=self.runtime_file,
                     restart_services=False,
                     systemctl_command=self.systemctl_command,
                 ).switch(

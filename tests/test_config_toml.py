@@ -56,7 +56,7 @@ class TomlConfigurationTests(unittest.TestCase):
             "YOUR_SERVER_IP_OR_DOMAIN:8443",
         )
         self.assertEqual(len(config.profiles), 7)
-        self.assertEqual(len(catalog.miners), 9)
+        self.assertEqual(len(catalog.miners), 8)
         self.assertEqual(
             set(config.document["profiles"]["kryptex"]),
             {"target_host", "target_port"},
@@ -396,6 +396,48 @@ class TomlProfileSwitchTests(unittest.TestCase):
             runtime.miner_pool,
             "tcp://127.0.0.1:3333",
         )
+
+    def test_runtime_is_generated_outside_source_config_directory(self) -> None:
+        self.root.joinpath("config.toml").write_text(
+            self.root.joinpath("config.toml").read_text(
+                encoding="utf-8"
+            ).replace(
+                'server = "YOUR_SERVER_IP_OR_DOMAIN:8443"',
+                'server = "relay.example.test:9443"',
+            ),
+            encoding="utf-8",
+        )
+        runtime_file = self.root / "platform-config/runtime.toml"
+        api = BaseApiSwitchProfile(
+            config_dir=self.root,
+            project_dir=PROJECT_ROOT,
+            runtime_file=runtime_file,
+            restart_services=False,
+            manage_krig_redirect=False,
+            environ={},
+            require_root=False,
+        )
+
+        result = api.switch("peryn", miner="onezerominer")
+
+        runtime = load_runtime_state(runtime_file)
+        self.assertTrue(runtime_file.is_file())
+        self.assertFalse((self.root / "runtime.toml").exists())
+        self.assertEqual(runtime.active_pool, "peryn")
+        self.assertEqual(runtime.active_miner, "onezerominer")
+        self.assertEqual(
+            runtime.client_local_forward,
+            "tcp://127.0.0.1:3333/pool.peryn.ai:3333",
+        )
+        self.assertIn(
+            "@relay.example.test:9443",
+            runtime.client_remote_relay,
+        )
+        self.assertIn(
+            "prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma",
+            runtime.miner_args,
+        )
+        self.assertEqual(result.miner_config_file, runtime_file)
 
     def test_requires_config_toml_without_env_fallback(self) -> None:
         (self.root / "config.toml").unlink()

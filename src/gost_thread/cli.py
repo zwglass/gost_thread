@@ -38,10 +38,7 @@ from gost_thread.base_apis.baseapi_node_runtime import (
     BaseApiNodeRuntime,
     ensure_node_enrollment,
 )
-from gost_thread.base_apis.baseapi_profiles import (
-    validate_profile_miners,
-    validate_profile_names,
-)
+from gost_thread.base_apis.baseapi_profiles import validate_profile_names
 from gost_thread.base_apis.baseapi_run_direct import (
     BaseApiRunDirect,
     DirectRunError,
@@ -162,28 +159,51 @@ def _miners_catalog_file(args: argparse.Namespace) -> Path:
     return _runtime_config_dir(args) / "miners.toml"
 
 
-def _runtime_file(args: argparse.Namespace) -> Path:
+def _path_layout(
+    args: argparse.Namespace,
+    *,
+    scope: str | None = None,
+) -> PathLayout:
+    values = os.environ.copy()
+    configured_dir = getattr(args, "config_dir", None)
+    if configured_dir is not None:
+        values["GOST_THREAD_CONFIG_DIR"] = str(configured_dir)
+    selected_scope = scope or getattr(args, "scope", None)
+    if selected_scope is not None:
+        values["GOST_THREAD_SCOPE"] = str(selected_scope)
+    return PathLayout.from_environment(environ=values)
+
+
+def _runtime_file(
+    args: argparse.Namespace,
+    *,
+    scope: str | None = None,
+) -> Path:
     configured = getattr(args, "runtime_file", None)
     if configured is not None:
         return configured
-    return _runtime_config_dir(args) / "runtime.toml"
+    return _path_layout(args, scope=scope).runtime_state_file
 
 
 def _miners_layout(args: argparse.Namespace) -> PathLayout:
-    layout = PathLayout.from_environment(scope=args.scope)
+    layout = _path_layout(args)
     configured_dir = getattr(args, "miners_dir", None)
-    config_dir = getattr(args, "config_dir", None)
-    if configured_dir is None and config_dir is None:
+    if configured_dir is None:
         return layout
     return PathLayout(
         scope=layout.scope,
-        config_dir=config_dir or layout.config_dir,
+        config_dir=layout.config_dir,
         data_dir=layout.data_dir,
         cache_dir=layout.cache_dir,
         state_dir=layout.state_dir,
         log_dir=layout.log_dir,
         runtime_dir=layout.runtime_dir,
         miners_dir=configured_dir or layout.miners_dir,
+        config_file=layout.config_file,
+        miners_catalog_file=layout.miners_catalog_file,
+        gateway_db=layout.gateway_db,
+        node_auth_file=layout.node_auth_file,
+        runtime_state_file=layout.runtime_state_file,
     )
 
 
@@ -893,6 +913,7 @@ def _profile_api(args: argparse.Namespace) -> BaseApiSwitchProfile:
     return BaseApiSwitchProfile(
         config_dir=_runtime_config_dir(args),
         project_dir=_project_dir(args),
+        runtime_file=_runtime_file(args),
         restart_services=getattr(args, "restart_services", None),
         systemctl_command=getattr(args, "systemctl", None),
     )
@@ -1189,10 +1210,7 @@ def _command_miners_start(args: argparse.Namespace) -> int:
     config_dir = _runtime_config_dir(args)
     config = load_app_config(_config_file(args))
     selected_scope = args.scope or config.api.scope
-    layout = PathLayout(
-        scope=selected_scope,
-        config_dir=config_dir,
-    )
+    layout = _path_layout(args, scope=selected_scope)
     use_sudo = (
         False
         if args.no_sudo
@@ -1237,7 +1255,7 @@ def _command_miners_start(args: argparse.Namespace) -> int:
         node_enroller=node_enroller,
         systemctl_command=args.systemctl,
         use_sudo=use_sudo,
-        runtime_file=config_dir / "runtime.toml",
+        runtime_file=_runtime_file(args, scope=selected_scope),
         config_dir=config_dir,
         timeout=_timeout(args, 5.0),
     ).start_miner(
@@ -1572,9 +1590,6 @@ def _command_config_validate(args: argparse.Namespace) -> int:
     catalog = load_miner_catalog(_miners_catalog_file(args))
     validate_app_against_catalog(config, catalog)
     validate_profile_names(dict(config.profiles))
-    validate_profile_miners(
-        {miner.miner_id for miner in catalog.miners}
-    )
     loaded = [str(config_file), str(_miners_catalog_file(args))]
     node_auth_path = PathLayout(
         config_dir=config_file.parent,

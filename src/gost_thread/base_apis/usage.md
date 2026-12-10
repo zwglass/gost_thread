@@ -151,8 +151,8 @@ payload = api.get_status_dict()
 
 ## 4. 安装 GOST
 
-`BaseApiInstallGost` 验证 server/client 配置中的 `GOST_BIN` 一致且可执行，
-保留已有配置文件，并安装 systemd unit。
+`BaseApiInstallGost` 从 `PATH` 或显式 API 参数解析 GOST 可执行文件，只安装
+`config.toml`、`miners.toml` 和 TOML-based systemd unit，并保留已有配置。
 
 ### 4.1 标准部署
 
@@ -207,14 +207,16 @@ result = installer.install()
 名称和入口：
 
 ```python
-installer.effective_config_file("server.env")
+installer.effective_config_file("config.toml")
+installer.effective_config_file("miners.toml")
 installer.get_gost_bin_path()
 installer.get_gost_bin_path_info()
 installer.check_gost_installed()
 installer.install_config_files()
 ```
 
-`effective_config_file()` 优先使用已安装配置，缺失时回退到项目模板。
+`effective_config_file()` 只接受 `config.toml` 和 `miners.toml`，优先使用
+已安装配置，缺失时回退到项目模板。
 `install_config_files()` 返回以下两个元组：
 
 ```python
@@ -401,7 +403,7 @@ result = installer.install_miner("srbminer", update=True)
 
 `BaseApiSwitchProfile` 读取用户可编辑的全局字段和 pool 目标地址；
 默认矿工、支持组合、矿工专用端点和 argv 由 `baseapi_profiles.py`
-统一提供。TOML 模式原子更新 `runtime.toml`，旧 env 模式保留兼容输出。
+统一提供。切换操作只原子更新生成的 `runtime.toml`。
 
 ### 6.1 切换并应用
 

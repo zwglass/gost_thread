@@ -637,6 +637,48 @@ class CliTests(unittest.TestCase):
         api_runtime.start_api.assert_called_once_with()
         self.assertEqual(runtime_class.call_args.kwargs["api_port"], 8765)
 
+    def test_miners_start_uses_platform_config_runtime_path(self) -> None:
+        runtime_config_dir = self.root / "platform-config"
+        result = mock.Mock(
+            succeeded=True,
+            message="Started pearl-miner.service",
+            error=None,
+        )
+
+        with (
+            mock.patch(
+                "gost_thread.cli._runtime_config_dir",
+                return_value=self.config_dir,
+            ),
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_CONFIG_DIR": str(runtime_config_dir)},
+            ),
+            mock.patch("gost_thread.cli.BaseApiStartMiners") as start_class,
+        ):
+            start_class.return_value.start_miner.return_value = result
+            code, _stdout, stderr = run_cli(
+                "miners",
+                "start",
+                "--pool",
+                "peryn",
+                "--miner",
+                "onezerominer",
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            start_class.call_args.kwargs["runtime_file"],
+            (runtime_config_dir / "runtime.toml").resolve(),
+        )
+        self.assertEqual(
+            start_class.call_args.kwargs["config_dir"],
+            self.config_dir,
+        )
+
     def test_gateway_enroll_writes_private_node_authentication(self) -> None:
         credentials = self.config_dir / "node-auth.toml"
         config_path = self.config_dir / "config.toml"

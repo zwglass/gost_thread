@@ -178,7 +178,7 @@ class PathLayout:
         self.runtime_state_file = self._resolve_file(
             runtime_state_file
             if runtime_state_file is not None
-            else self.safe_join(self.state_dir, RUNTIME_STATE_FILE_NAME),
+            else self.safe_join(self.config_dir, RUNTIME_STATE_FILE_NAME),
             "runtime_state_file",
         )
 

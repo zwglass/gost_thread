@@ -16,8 +16,9 @@ uv run gost-thread config validate
 uv run gost-thread config show
 ```
 
-`config.toml` is required. There is no fallback to `profiles.env`,
-`client.env`, or `miner.env`. Runtime paths are not user-configurable.
+`config.toml` and `miners.toml` are the only user-maintained configuration
+inputs. Runtime file locations come from `PathLayout`; runtime endpoint fields
+cannot be configured in `config.toml`.
 
 Profile business definitions are code-owned in
 `src/gost_thread/base_apis/baseapi_profiles.py`.

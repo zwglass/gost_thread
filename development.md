@@ -4,8 +4,8 @@
 服务操作和路径解析迁移到 Python，并使用 `uv` 管理 Python 环境、使用
 `platformdirs` 统一解析运行时目录。
 
-当前阶段只建立实施方案，不修改现有业务逻辑。原有的 Bash 脚本和 `.env`
-配置继续可用，后续迁移必须保持兼容。
+当前实现以 Python CLI 为主入口。用户配置只使用 `config.toml` 和
+`miners.toml`；`.env` 配置不再读取。
 
 ## 1. 当前基线
 
@@ -13,15 +13,15 @@
 
 | 入口 | 当前职责 | 迁移目标 |
 | --- | --- | --- |
-| `gost-thread` | Bash 实现的 profile 管理 CLI | Python CLI，迁移完成后替换 |
+| `gost-thread` | Python CLI 的兼容启动脚本 | Python CLI |
 | `install.sh` | 已删除 | Python CLI 直接安装和管理 |
-| `scripts/install_gost.sh` | 安装 GOST 配置和 systemd 服务 | Python `services install` |
+| `scripts/install_gost.sh` | 委托 Python `services install` | Python `services install` |
 | `scripts/install_pearl_miners.sh` | 已删除 | `BaseApiInstallMiners` 和 Python `miners install/update` |
 | `scripts/switch_profile.sh` | 校验 profile 并生成运行时配置 | Python `profiles use` |
 | `scripts/run_pearl_miners_direct.sh` | 已删除 | `BaseApiRunDirect` 和 Python `run direct` |
 | `scripts/start_*.sh`、`scripts/stop_*.sh` | systemd 服务控制 | Python `services start/stop/status` |
-| `scripts/uninstall.sh` | 删除服务和配置 | Python `uninstall`，默认要求明确确认 |
-| `configs/*.env` | 旧兼容文件 | TOML 是唯一 Python 配置格式，不再读取 env 回退 |
+| `scripts/uninstall.sh` | 删除已安装服务，保留用户配置 | Python `uninstall` |
+| `configs/*.env` | 已删除 | TOML 是唯一配置格式 |
 
 当前版本已经具备 `pyproject.toml`、`.python-version`、`uv.lock` 和
 `platformdirs` 依赖，但 Python 入口仍只是占位实现。正式迁移前应先完成配置模型
@@ -102,9 +102,9 @@ src/gost_thread/
     config.example.toml
     miners.toml
     systemd/
-      gost-server.service
-      gost-client.service
-      pearl-miner.service
+      gost-server.toml.service
+      gost-client.toml.service
+      pearl-miner.toml.service
 tests/
   test_paths.py
   test_config_migration.py
@@ -174,10 +174,10 @@ uv sync --locked --no-dev
 
 | 属性 | 用途 |
 | --- | --- |
-| `config_dir` | 主配置、profile、token 引用和用户覆盖项 |
+| `config_dir` | 主配置、profile、token 引用、用户覆盖项和 runtime 状态 |
 | `data_dir` | 持久应用数据、默认矿工目录 |
 | `cache_dir` | Release 元数据、下载文件和可清理缓存 |
-| `state_dir` | 当前 profile、安装元数据和锁文件 |
+| `state_dir` | 安装元数据、数据库和锁文件 |
 | `log_dir` | 应用自身日志；有 journald 时只作为调试输出 |
 | `runtime_dir` | PID、临时 socket、运行锁 |
 | `miners_dir` | 矿工安装根目录 |
@@ -252,10 +252,16 @@ PlatformDirs("gost-thread", appauthor=False, opinion=True)
 <cache_dir>/miners/
 ```
 
-安装锁、版本元数据和当前活动配置使用：
+安装锁、版本元数据和数据库使用：
 
 ```text
 <state_dir>/
+```
+
+动态生成的当前活动配置使用：
+
+```text
+<config_dir>/runtime.toml
 ```
 
 ### 5.3 路径优先级
@@ -303,7 +309,7 @@ PEARL_MINERS_DIR
 
 ```text
 config.toml          # 用户和部署实例配置
-miners.toml          # 矿工定义；可由应用模板生成或由用户覆盖
+miners.toml          # 用户维护的矿工定义
 ```
 
 仓库提供不含真实凭据的模板：
@@ -371,11 +377,6 @@ source = "fixed"
 url = "https://pearl.alphapool.tech/downloads/alpha-miner"
 install_type = "binary"
 binary_name = "alpha-miner"
-
-[[miners]]
-id = "lpminer"
-source = "manual"
-binary_name = "lpminer"
 ```
 
 具体 schema 在实现前应固化为数据类，未知字段和未知矿工 ID 必须报错，而不是忽略。
@@ -457,7 +458,7 @@ result = migrate_user_config(
 | `client.env` | `[gost.client]` |
 | `profiles.env` | `[profile_defaults]`、代码定义 profile 的目标地址和 `[gpus.*]` |
 | `miners.env` | `miners.toml` |
-| `miner.env` | `<state_dir>/runtime.toml` |
+| `miner.env` | `<config_dir>/runtime.toml` |
 | `PEARL_MINERS_DIR` | `PathLayout.miners_dir` |
 | Bash 参数数组 | TOML 字符串数组 |
 

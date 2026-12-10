@@ -19,13 +19,7 @@ rm -f /etc/systemd/system/pearl-miner.service
 rm -f /etc/systemd/system/lpminer.service
 rm -f /usr/local/lib/gost-thread/wait-for-pearl-miner-pool
 rm -f /usr/local/lib/gost-thread/wait-for-lpminer-pool
-rm -f /etc/gost-thread/server.env
-rm -f /etc/gost-thread/client.env
-rm -f /etc/gost-thread/lpminer.env
-rm -f /etc/gost-thread/miner.env
-rm -f /etc/gost-thread/miners.env
-rmdir /etc/gost-thread 2>/dev/null || true
 
 systemctl daemon-reload
 
-echo "Removed gost-thread systemd services and config files."
+echo "Removed gost-thread systemd services; user configuration was preserved."

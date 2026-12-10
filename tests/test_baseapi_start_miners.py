@@ -187,6 +187,39 @@ class BaseApiStartMinersTests(unittest.TestCase):
             ],
         )
 
+    def test_builtin_profile_switch_uses_configured_runtime_file(self) -> None:
+        source_config_dir = self.root / "source-config"
+        runtime_file = self.root / "platform-config/runtime.toml"
+        api = BaseApiStartMiners(
+            use_sudo=False,
+            config_dir=source_config_dir,
+            runtime_file=runtime_file,
+            command_runner=self.command_runner,
+            status_provider=self.status_provider_factory(),
+            tcp_probe=lambda _host, _port: True,
+        )
+
+        with mock.patch(
+            "gost_thread.base_apis.baseapi_start_miners.BaseApiSwitchProfile"
+        ) as switch_class:
+            switch_class.return_value.switch.return_value = mock.Mock(
+                succeeded=True
+            )
+            switched, error = api._switch_profile(
+                "peryn",
+                "onezerominer",
+                (),
+            )
+
+        self.assertTrue(switched)
+        self.assertIsNone(error)
+        switch_class.assert_called_once_with(
+            config_dir=source_config_dir,
+            runtime_file=runtime_file,
+            restart_services=False,
+            systemctl_command=("systemctl",),
+        )
+
     def test_enrolls_and_starts_api_before_preparing_miner(self) -> None:
         events: list[str] = []
         enrollment = mock.Mock(enrolled=True)

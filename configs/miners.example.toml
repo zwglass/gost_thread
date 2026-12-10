@@ -1,12 +1,6 @@
 schema_version = 1
 
 [[miners]]
-id = "lpminer"
-source = "manual"
-binary_name = "lpminer"
-install_type = "binary"
-
-[[miners]]
 id = "alpha-miner"
 source = "fixed"
 install_type = "binary"

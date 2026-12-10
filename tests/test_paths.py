@@ -39,6 +39,10 @@ class PathLayoutTests(unittest.TestCase):
         self.assertEqual(layout.runtime_dir, Path(expected.user_runtime_dir))
         self.assertEqual(layout.miners_dir, Path(expected.user_data_dir) / "miners")
         self.assertEqual(
+            layout.runtime_state_file,
+            Path(expected.user_config_dir) / "runtime.toml",
+        )
+        self.assertEqual(
             layout.gateway_db,
             Path(expected.user_state_dir) / "gateway.sqlite3",
         )
@@ -62,6 +66,10 @@ class PathLayoutTests(unittest.TestCase):
         self.assertEqual(layout.state_dir, Path(expected.site_state_dir))
         self.assertEqual(layout.log_dir, Path(expected.site_log_dir))
         self.assertEqual(layout.runtime_dir, Path(expected.site_runtime_dir))
+        self.assertEqual(
+            layout.runtime_state_file,
+            Path(expected.site_config_dir) / "runtime.toml",
+        )
 
     def test_managed_files_and_subdirectories_are_derived(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,7 +90,7 @@ class PathLayoutTests(unittest.TestCase):
             )
             self.assertEqual(
                 layout.file(FileKind.RUNTIME_STATE),
-                root / "state/runtime.toml",
+                root / "config/runtime.toml",
             )
             self.assertEqual(
                 layout.file(FileKind.GATEWAY_DB),
@@ -128,6 +136,10 @@ class PathLayoutTests(unittest.TestCase):
             self.assertEqual(layout.config_dir, root / "config")
             self.assertEqual(layout.miners_dir, root / "legacy-miners")
             self.assertEqual(layout.config_file, root / "custom/config.toml")
+            self.assertEqual(
+                layout.runtime_state_file,
+                root / "config/runtime.toml",
+            )
             self.assertEqual(
                 layout.gateway_db,
                 root / "custom/gateway.sqlite3",

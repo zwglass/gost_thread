@@ -546,3 +546,11 @@ class APISettings:
             runtime_dir=base.runtime_dir,
             miners_dir=self.miners_dir or base.miners_dir,
         )
+
+    def runtime_file(
+        self,
+        environ: Mapping[str, str] | None = None,
+    ) -> Path:
+        """Return the PathLayout-owned active runtime state file."""
+
+        return self.miner_layout(environ).runtime_state_file

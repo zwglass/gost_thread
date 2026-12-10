@@ -44,14 +44,24 @@ class BaseApiInstallGostTests(unittest.TestCase):
         self.gost_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         self.gost_bin.chmod(0o755)
 
-        for name in ("server.env", "client.env"):
-            (self.template_dir / name).write_text(
-                f"GOST_BIN='{self.gost_bin}'\n",
-                encoding="utf-8",
-            )
-        for name in ("gost-server.service", "gost-client.service"):
+        (self.template_dir / "config.example.toml").write_text(
+            'schema_version = 1\n[app]\nrole = "client"\n',
+            encoding="utf-8",
+        )
+        (self.template_dir / "miners.example.toml").write_text(
+            "schema_version = 1\n",
+            encoding="utf-8",
+        )
+        for name in (
+            "gost-server.toml.service",
+            "gost-client.toml.service",
+        ):
             (self.systemd_template_dir / name).write_text(
-                f"[Service]\n# {name}\n",
+                (
+                    "[Service]\n"
+                    "Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@\n"
+                    f"ExecStart=@PYTHON@ -m gost_thread services {name}\n"
+                ),
                 encoding="utf-8",
             )
 
@@ -123,7 +133,7 @@ class BaseApiInstallGostTests(unittest.TestCase):
 
         self.assertEqual(path, self.gost_bin)
 
-    def test_legacy_env_bin_paths_do_not_override_api_path(self) -> None:
+    def test_legacy_env_files_are_not_read(self) -> None:
         self.config_dir.mkdir()
         (self.config_dir / "server.env").write_text(
             "GOST_BIN=/missing/server-gost\n",
@@ -147,24 +157,27 @@ class BaseApiInstallGostTests(unittest.TestCase):
 
     def test_install_config_files_preserves_existing_configs(self) -> None:
         self.config_dir.mkdir()
-        server = self.config_dir / "server.env"
-        server.write_text("GOST_BIN='/custom/gost'\n", encoding="utf-8")
+        config = self.config_dir / "config.toml"
+        config.write_text(
+            'schema_version = 1\n[app]\nrole = "client"\n',
+            encoding="utf-8",
+        )
 
         installed, preserved = self.installer().install_config_files()
 
-        self.assertEqual(
-            server.read_text(encoding="utf-8"),
-            "GOST_BIN='/custom/gost'\n",
-        )
-        self.assertEqual(preserved, (server,))
+        self.assertIn('role = "client"', config.read_text(encoding="utf-8"))
+        self.assertEqual(preserved, (config,))
         self.assertEqual(
             installed,
-            (self.config_dir / "client.env",),
+            (self.config_dir / "miners.toml",),
         )
         if os.name == "posix":
-            self.assertEqual(server.stat().st_mode & 0o777, 0o644)
             self.assertEqual(
-                (self.config_dir / "client.env").stat().st_mode & 0o777,
+                config.stat().st_mode & 0o777,
+                0o644,
+            )
+            self.assertEqual(
+                (self.config_dir / "miners.toml").stat().st_mode & 0o777,
                 0o644,
             )
 
