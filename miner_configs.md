@@ -37,5 +37,6 @@ sudo ./mhminer --mine --algo pearl --protocol v2  --pool stratum+tcp://127.0.0.1
 sudo ./wildrig-multi --mine --algo pearl --protocol v2  --url stratum+tcp://127.0.0.1:3333 --user prl1p22pq5hnskyrpysvtx8yqayq8vurrrfu0jzmyeqtjxs7r75k8jvuqpqspma --worker rtx3090 --cclk 1700 \
   --coff 180 \
   --mclk 405 \
+  --fan 50 \
   --pass x
 ```

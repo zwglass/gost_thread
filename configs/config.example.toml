@@ -59,7 +59,7 @@ target_host = "pool.peryn.ai"
 target_port = 3333
 
 [gpus.rtx3090]
-lock_core_clock = 1470
+lock_core_clock = 1700
 core_clock_offset = 180
 memory_clock = 405
 
