@@ -61,6 +61,24 @@ class NodeRecord:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class NodeStatusSnapshot:
+    node_id: str
+    observed_at: str
+    reachable: bool
+    payload: dict[str, object]
+    error: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "node_id": self.node_id,
+            "observed_at": self.observed_at,
+            "reachable": self.reachable,
+            "payload": self.payload,
+            "error": self.error,
+        }
+
+
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -106,6 +124,14 @@ CREATE TABLE IF NOT EXISTS audit_events (
     request_id TEXT,
     source_ip TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_status_snapshots (
+    node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    observed_at TEXT NOT NULL,
+    reachable INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    error TEXT
 );
 """
 
@@ -196,6 +222,18 @@ class GatewayStore:
             raise GatewayStoreError("could not persist gateway user")
         return self._user_record(row)
 
+    def ensure_bootstrap_user(self) -> UserRecord:
+        """Return the non-interactive owner used by configured enrollment."""
+
+        principal = AuthPrincipal(
+            issuer="urn:gost-thread:gateway",
+            subject="bootstrap",
+            display_name="Gateway bootstrap",
+            roles=("system",),
+            method="configured-enrollment",
+        )
+        return self.upsert_user(principal)
+
     def issue_enrollment_code(
         self,
         owner_user_id: int,
@@ -285,6 +323,161 @@ class GatewayStore:
         if node_row is None:
             raise GatewayStoreError("could not create gateway node")
         return self._node_record(node_row), owner_user_id
+
+    def enroll_with_shared_key(
+        self,
+        *,
+        name: str,
+        endpoint: str,
+    ) -> tuple[NodeRecord, int]:
+        """Create or refresh a node enrolled with the configured shared key."""
+
+        owner = self.ensure_bootstrap_user()
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            owner_rows = connection.execute(
+                """
+                SELECT id, owner_user_id, name, endpoint, status,
+                       created_at, last_seen_at, revoked_at
+                FROM nodes
+                WHERE owner_user_id = ? AND name = ? AND status = 'active'
+                  AND revoked_at IS NULL
+                ORDER BY created_at, id
+                LIMIT 1
+                """,
+                (owner.id, name),
+            )
+            row = owner_rows.fetchone()
+            if row is None:
+                row = connection.execute(
+                    """
+                    SELECT id, owner_user_id, name, endpoint, status,
+                           created_at, last_seen_at, revoked_at
+                    FROM nodes
+                    WHERE endpoint = ? AND status = 'active'
+                      AND revoked_at IS NULL
+                    ORDER BY created_at, id
+                    LIMIT 1
+                    """,
+                    (endpoint,),
+                ).fetchone()
+            if row is None:
+                node_id = uuid4().hex
+                connection.execute(
+                    """
+                    INSERT INTO nodes (
+                        id, owner_user_id, name, endpoint, status,
+                        created_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, 'active', ?, ?)
+                    """,
+                    (
+                        node_id,
+                        owner.id,
+                        name,
+                        endpoint,
+                        now,
+                        now,
+                    ),
+                )
+                row = connection.execute(
+                    """
+                    SELECT id, owner_user_id, name, endpoint, status,
+                           created_at, last_seen_at, revoked_at
+                    FROM nodes
+                    WHERE id = ?
+                    """,
+                    (node_id,),
+                ).fetchone()
+            else:
+                connection.execute(
+                    """
+                    UPDATE nodes
+                    SET endpoint = ?, name = ?, last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (endpoint, name, now, row["id"]),
+                )
+                row = connection.execute(
+                    """
+                    SELECT id, owner_user_id, name, endpoint, status,
+                           created_at, last_seen_at, revoked_at
+                    FROM nodes
+                    WHERE id = ?
+                    """,
+                    (row["id"],),
+                ).fetchone()
+        if row is None:
+            raise GatewayStoreError("could not create gateway node")
+        return self._node_record(row), owner.id
+
+    def store_node_status(
+        self,
+        node_id: str,
+        *,
+        observed_at: str,
+        reachable: bool,
+        payload: dict[str, object] | None = None,
+        error: str | None = None,
+    ) -> NodeStatusSnapshot:
+        selected_payload = payload or {}
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO node_status_snapshots (
+                    node_id, observed_at, reachable, payload_json, error
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    observed_at = excluded.observed_at,
+                    reachable = excluded.reachable,
+                    payload_json = excluded.payload_json,
+                    error = excluded.error
+                """,
+                (
+                    node_id,
+                    observed_at,
+                    1 if reachable else 0,
+                    json.dumps(
+                        selected_payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    error,
+                ),
+            )
+        return NodeStatusSnapshot(
+            node_id=node_id,
+            observed_at=observed_at,
+            reachable=reachable,
+            payload=selected_payload,
+            error=error,
+        )
+
+    def get_node_status(
+        self,
+        node_id: str,
+    ) -> NodeStatusSnapshot | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT node_id, observed_at, reachable, payload_json, error
+                FROM node_status_snapshots
+                WHERE node_id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+        return None if row is None else self._status_record(row)
+
+    def list_node_statuses(self) -> tuple[NodeStatusSnapshot, ...]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT node_id, observed_at, reachable, payload_json, error
+                FROM node_status_snapshots
+                ORDER BY node_id
+                """
+            ).fetchall()
+        return tuple(self._status_record(row) for row in rows)
 
     def list_nodes(self) -> tuple[NodeRecord, ...]:
         with self._connect() as connection:
@@ -396,6 +589,23 @@ class GatewayStore:
             revoked_at=(
                 str(row["revoked_at"])
                 if row["revoked_at"] is not None
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _status_record(row: sqlite3.Row) -> NodeStatusSnapshot:
+        payload = json.loads(row["payload_json"])
+        if not isinstance(payload, dict):
+            payload = {}
+        return NodeStatusSnapshot(
+            node_id=str(row["node_id"]),
+            observed_at=str(row["observed_at"]),
+            reachable=bool(row["reachable"]),
+            payload=payload,
+            error=(
+                str(row["error"])
+                if row["error"] is not None
                 else None
             ),
         )

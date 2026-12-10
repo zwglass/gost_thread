@@ -119,6 +119,9 @@ class APISettings:
     oidc_required_roles: tuple[str, ...] = ()
     oidc_authorized_party: str | None = None
     gateway_url: str | None = None
+    gateway_enrollment_code: str | None = None
+    gateway_advertised_endpoint: str | None = None
+    gateway_status_poll_seconds: float = 10.0
     gateway_db: Path | None = None
     gateway_signing_key: str | None = None
     gateway_allowed_node_hosts: tuple[str, ...] = ()
@@ -131,6 +134,10 @@ class APISettings:
     def __post_init__(self) -> None:
         if self.timeout <= 0:
             raise ValueError("timeout must be greater than zero")
+        if self.gateway_status_poll_seconds <= 0:
+            raise ValueError(
+                "gateway_status_poll_seconds must be greater than zero"
+            )
         if self.signature_max_age <= 0:
             raise ValueError("signature_max_age must be greater than zero")
         if self.api_token is not None and not self.api_token:
@@ -216,6 +223,18 @@ class APISettings:
                 self,
                 "gateway_url",
                 self.gateway_url.strip().rstrip("/") or None,
+            )
+        if self.gateway_enrollment_code is not None:
+            object.__setattr__(
+                self,
+                "gateway_enrollment_code",
+                self.gateway_enrollment_code.strip() or None,
+            )
+        if self.gateway_advertised_endpoint is not None:
+            object.__setattr__(
+                self,
+                "gateway_advertised_endpoint",
+                self.gateway_advertised_endpoint.strip().rstrip("/") or None,
             )
         if self.node_id is not None:
             object.__setattr__(
@@ -343,6 +362,15 @@ class APISettings:
                 "GOST_THREAD_OIDC_AUTHORIZED_PARTY"
             ),
             gateway_url=values.get("GOST_THREAD_GATEWAY_URL"),
+            gateway_enrollment_code=values.get(
+                "GOST_THREAD_GATEWAY_ENROLLMENT_CODE"
+            ),
+            gateway_advertised_endpoint=values.get(
+                "GOST_THREAD_GATEWAY_ADVERTISED_ENDPOINT"
+            ),
+            gateway_status_poll_seconds=float(
+                values.get("GOST_THREAD_GATEWAY_STATUS_POLL_SECONDS", "10")
+            ),
             gateway_db=path_layout.gateway_db,
             gateway_signing_key=values.get(
                 "GOST_THREAD_GATEWAY_SIGNING_KEY"
@@ -441,6 +469,9 @@ class APISettings:
                 if role is APIRole.NODE and node_auth is not None
                 else config.gateway.url
             ),
+            gateway_enrollment_code=config.gateway.enrollment_code,
+            gateway_advertised_endpoint=config.gateway.advertised_endpoint,
+            gateway_status_poll_seconds=config.gateway.status_poll_seconds,
             gateway_db=path_layout.gateway_db,
             gateway_signing_key=config.gateway.signing_key or None,
             gateway_allowed_node_hosts=config.gateway.allowed_node_hosts,

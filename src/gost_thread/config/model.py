@@ -13,6 +13,7 @@ APP_CONFIG_SCHEMA_VERSION: Final = 1
 
 _SECRET_KEYS: Final = {
     "api_token",
+    "enrollment_code",
     "password",
     "signing_key",
     "token",
@@ -65,6 +66,9 @@ class APIOIDCConfig:
 @dataclass(frozen=True, slots=True)
 class APIGatewayConfig:
     url: str = ""
+    enrollment_code: str = ""
+    advertised_endpoint: str = ""
+    status_poll_seconds: float = 10.0
     signing_key: str = ""
     allowed_node_hosts: tuple[str, ...] = ()
     allow_node_http: bool = False
@@ -469,6 +473,19 @@ def _parse_api_config(
             url=_optional_str(
                 gateway.get("url"),
                 f"{prefix}.gateway.url",
+            ),
+            enrollment_code=_optional_str(
+                gateway.get("enrollment_code"),
+                f"{prefix}.gateway.enrollment_code",
+            ),
+            advertised_endpoint=_optional_str(
+                gateway.get("advertised_endpoint"),
+                f"{prefix}.gateway.advertised_endpoint",
+            ),
+            status_poll_seconds=_positive_float(
+                gateway.get("status_poll_seconds"),
+                f"{prefix}.gateway.status_poll_seconds",
+                default=10.0,
             ),
             signing_key=_optional_str(
                 gateway.get("signing_key"),

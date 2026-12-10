@@ -224,12 +224,25 @@ sudo uv run gost-thread miners install \
 
 ```bash
 uv run gost-thread miners start
-uv run gost-thread miners start --pool luckypool --miner srbminer
+uv run gost-thread miners start --pool peryn --miner onezerominer
 uv run gost-thread miners start \
-  --pool luckypool \
-  --miner srbminer \
+  --pool peryn \
+  --miner onezerominer \
   --miner-arg=--no-tui
 ```
+
+当 `config.toml` 使用 `api.role = "node"` 时，`miners start` 还会从配置读取：
+
+```toml
+[api.gateway]
+url = "https://10.0.0.20:8766"
+enrollment_code = "<共享引导密钥>"
+advertised_endpoint = "https://10.0.0.21:8765"
+```
+
+它会先用共享引导密钥注册或刷新本机 endpoint，写入 `node-auth.toml`，然后
+安装、启动并检查 `gost-thread-api.service`，最后启动 GOST client 和矿工。
+共享引导密钥和 endpoint 不从命令行参数读取。
 
 停止并禁用矿工服务：
 

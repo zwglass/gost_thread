@@ -287,6 +287,46 @@ class GatewayAPITests(unittest.TestCase):
         )
         self.assertTrue(signing_key)
 
+    def test_shared_enrollment_key_can_refresh_the_same_node(self) -> None:
+        shared_key = "shared-enrollment-" + "s" * 32
+        settings = replace(
+            self.settings,
+            gateway_enrollment_code=shared_key,
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                service=self.service,
+                oidc_verifier=self.verifier,
+                gateway_http_client=self.gateway_client,
+            ),
+            client=("127.0.0.1", 50000),
+        )
+        request = {
+            "code": shared_key,
+            "name": "Node Shared",
+            "endpoint": "https://node.example",
+        }
+
+        first = client.post("/api/v1/gateway/enroll", json=request)
+        second = client.post("/api/v1/gateway/enroll", json=request)
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(
+            first.json()["data"]["enrollment_method"],
+            "shared-key",
+        )
+        self.assertEqual(
+            first.json()["data"]["node_id"],
+            second.json()["data"]["node_id"],
+        )
+        listed = client.get(
+            "/api/v1/gateway/nodes",
+            headers=self.auth_a,
+        )
+        self.assertEqual(len(listed.json()["data"]), 1)
+
     def test_gateway_accepts_any_configured_required_role(self) -> None:
         viewer = AuthPrincipal(
             issuer="https://id.example.com",
@@ -493,6 +533,74 @@ class GatewayAPITests(unittest.TestCase):
             miner=None,
             miner_args=[],
         )
+
+    def test_gateway_returns_cached_shape_for_all_miner_statuses(self) -> None:
+        node_id, node_signing_key = self.enroll_node()
+        node_settings = APISettings(
+            config_dir=self.root / "node-config",
+            project_dir=self.root,
+            role=APIRole.NODE,
+            node_id=node_id,
+            node_signing_key=node_signing_key,
+            timeout=5,
+        )
+        node_service = mock.Mock()
+        node_service.status.return_value = replace(
+            mining_status(),
+            node_id=node_id,
+            active_pool="peryn",
+            active_miner="onezerominer",
+        )
+        self.node_app = create_app(node_settings, service=node_service)
+
+        response = self.client.get(
+            "/api/v1/gateway/miner-statuses",
+            headers=self.auth_a,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        nodes = response.json()["data"]["nodes"]
+        self.assertEqual(len(nodes), 1)
+        self.assertTrue(nodes[0]["reachable"])
+        self.assertTrue(nodes[0]["mining_running"])
+        self.assertEqual(nodes[0]["active_pool"], "peryn")
+        self.assertEqual(nodes[0]["active_miner"], "onezerominer")
+        snapshot = self.app.state.api.gateway_store.get_node_status(node_id)
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertTrue(snapshot.reachable)
+
+    def test_gateway_typed_command_proxies_and_refreshes_status(self) -> None:
+        node_id, node_signing_key = self.enroll_node()
+        node_settings = APISettings(
+            config_dir=self.root / "node-config",
+            project_dir=self.root,
+            role=APIRole.NODE,
+            node_id=node_id,
+            node_signing_key=node_signing_key,
+            timeout=5,
+        )
+        node_service = mock.Mock()
+        node_service.start_miner.return_value = {
+            "succeeded": True,
+            "status": "started",
+        }
+        node_service.status.return_value = mining_status()
+        self.node_app = create_app(node_settings, service=node_service)
+
+        response = self.client.post(
+            f"/api/v1/gateway/nodes/{node_id}/miners/start",
+            headers=self.auth_a,
+            json={"pool": "peryn", "miner": "onezerominer"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        node_service.start_miner.assert_called_once_with(
+            pool="peryn",
+            miner="onezerominer",
+            miner_args=[],
+        )
+        node_service.status.assert_called_once_with(None)
 
     def test_machine_identity_resolves_and_downloads_miner_artifact(self) -> None:
         node_id, node_signing_key = self.enroll_node()

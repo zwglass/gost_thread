@@ -24,11 +24,18 @@ from gost_thread.base_apis.baseapi_install_gost import (
     GostRole,
     install_gost,
 )
+from gost_thread.base_apis.baseapi_gateway_bootstrap import (
+    ensure_gateway_enrollment_code,
+)
 from gost_thread.base_apis.baseapi_install_miners import (
     BaseApiInstallMiners,
     MinerInstallError,
 )
 from gost_thread.base_apis.baseapi_manage_services import manage_service
+from gost_thread.base_apis.baseapi_node_runtime import (
+    BaseApiNodeRuntime,
+    ensure_node_enrollment,
+)
 from gost_thread.base_apis.baseapi_profiles import (
     validate_profile_miners,
     validate_profile_names,
@@ -40,7 +47,7 @@ from gost_thread.base_apis.baseapi_run_direct import (
 from gost_thread.base_apis.baseapi_service_control import (
     MinerServiceControlError,
 )
-from gost_thread.base_apis.baseapi_start_miners import start_miner
+from gost_thread.base_apis.baseapi_start_miners import BaseApiStartMiners
 from gost_thread.base_apis.baseapi_status import (
     DEFAULT_SERVICE_NAMES,
     GOST_CLIENT_SERVICE,
@@ -519,6 +526,16 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="literal extra miner argument; may be repeated",
     )
+    miner_start.add_argument(
+        "--systemd-dir",
+        type=_absolute_path,
+        help="override the systemd unit directory for the node API",
+    )
+    miner_start.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        help="select platformdirs user or system paths",
+    )
     miner_start.set_defaults(handler=_command_miners_start)
 
     miner_stop = miner_commands.add_parser(
@@ -688,7 +705,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gateway_enroll = gateway_commands.add_parser(
         "enroll",
-        help="claim a node registration with a one-time code",
+        help="manually enroll a node with a shared or compatibility code",
     )
     gateway_enroll.add_argument(
         "--json",
@@ -1037,15 +1054,63 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 def _command_miners_start(args: argparse.Namespace) -> int:
     config_dir = _runtime_config_dir(args)
-    result = start_miner(
-        pool=args.pool,
-        miner=args.miner,
-        miner_args=tuple(args.miner_arg),
+    config = load_app_config(_config_file(args))
+    selected_scope = args.scope or config.api.scope
+    layout = PathLayout(
+        scope=selected_scope,
+        config_dir=config_dir,
+    )
+    use_sudo = (
+        False
+        if args.no_sudo
+        else (
+            config.api.use_sudo
+            if config.api.use_sudo is not None
+            else True
+        )
+    )
+    if (
+        config.api.role != "node"
+        and (
+            config.api.gateway.enrollment_code.strip()
+            or config.api.gateway.advertised_endpoint.strip()
+        )
+    ):
+        raise ValueError(
+            "api.role must be node when gateway enrollment_code or "
+            "advertised_endpoint is configured"
+        )
+    node_enroller = None
+    api_runtime = None
+    if config.api.role == "node":
+        node_enroller = lambda: ensure_node_enrollment(
+            config,
+            config_dir=config_dir,
+            backup_dir=layout.backups_dir,
+        )
+        api_runtime = BaseApiNodeRuntime(
+            config_dir=config_dir,
+            project_dir=_project_dir(args),
+            api_host=config.api.host,
+            api_port=config.api.port,
+            scope=selected_scope,
+            systemd_dir=args.systemd_dir,
+            systemctl_command=args.systemctl,
+            use_sudo=use_sudo,
+            timeout=_timeout(args, 30.0),
+        )
+    result = BaseApiStartMiners(
+        api_runtime=api_runtime,
+        node_enroller=node_enroller,
         systemctl_command=args.systemctl,
-        use_sudo=False if args.no_sudo else None,
+        use_sudo=use_sudo,
         runtime_file=config_dir / "runtime.toml",
         config_dir=config_dir,
         timeout=_timeout(args, 5.0),
+    ).start_miner(
+        pool=args.pool,
+        miner=args.miner,
+        miner_args=tuple(args.miner_arg),
     )
     if _wants_json(args):
         _print_json(result.to_dict())
@@ -1213,6 +1278,12 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     path_layout = PathLayout.from_environment(scope=args.scope)
     config_file = path_layout.config_file
     config = load_app_config(config_file)
+    if config.api.role == "gateway" and not config.api.gateway.enrollment_code.strip():
+        ensure_gateway_enrollment_code(
+            config_file=config_file,
+            backup_dir=path_layout.backups_dir,
+        )
+        config = load_app_config(config_file)
     api_config = config.api
     node_auth = None
     if api_config.role == "node":

@@ -199,8 +199,13 @@ HTTP 状态码：
 | `GET` | `/api/v1/profiles/{pool}` | profile 详情 |
 | `POST` | `/api/v1/profiles/{pool}/activate` | 应用 profile |
 | `GET` | `/api/v1/miners` | 矿工安装状态 |
+| `GET` | `/api/v1/gateway/miner-statuses` | 网关聚合所有活动节点的矿机状态 |
+| `GET` | `/api/v1/gateway/nodes/{node_id}/status` | 立即刷新并返回一个节点状态 |
 | `GET` | `/api/v1/gateway/miners/{miner_id}/release` | 节点签名获取最新 GitHub Release 清单 |
 | `GET` | `/api/v1/gateway/miners/{miner_id}/artifacts/{digest}` | 节点签名复制已缓存制品 |
+| `POST` | `/api/v1/gateway/nodes/{node_id}/miners/start` | 网关签名转发启动命令 |
+| `POST` | `/api/v1/gateway/nodes/{node_id}/miners/stop` | 网关签名转发停止命令 |
+| `POST` | `/api/v1/gateway/nodes/{node_id}/miners/restart` | 网关签名转发重启命令 |
 | `POST` | `/api/v1/miners/install` | 安装矿工 |
 | `POST` | `/api/v1/miners/update` | 更新矿工 |
 | `POST` | `/api/v1/miners/start` | 准备 client 并启动矿工 |
@@ -209,6 +214,10 @@ HTTP 状态码：
 | `GET` | `/api/v1/services` | 查询 GOST server/client |
 | `POST` | `/api/v1/services/install` | 安装 GOST 配置和 unit |
 | `POST` | `/api/v1/services/{service}/{action}` | 启动、停止或重启 GOST 服务 |
+
+网关角色会后台签名请求每个活动节点的 `/api/v1/status`，并将结果保存在
+gateway 数据库中。共享前端只调用 auth_gateway，不直接访问节点 API。节点
+endpoint、共享引导密钥和状态轮询间隔均来自 `[api.gateway]` 配置。
 
 ## 6. curl 示例
 

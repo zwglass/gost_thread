@@ -89,6 +89,9 @@ class TomlConfigurationTests(unittest.TestCase):
         document["api"]["gateway"].update(
             {
                 "url": "https://gateway.example.com",
+                "enrollment_code": "shared-bootstrap-key-" + "y" * 32,
+                "advertised_endpoint": "https://10.0.0.21:8765",
+                "status_poll_seconds": 15,
                 "signing_key": "x" * 32,
                 "allowed_node_hosts": ["10.0.0.21", "10.0.0.22:8765"],
             }
@@ -122,8 +125,14 @@ class TomlConfigurationTests(unittest.TestCase):
             config.api.gateway.allowed_node_hosts,
             ("10.0.0.21", "10.0.0.22:8765"),
         )
+        self.assertEqual(
+            config.api.gateway.advertised_endpoint,
+            "https://10.0.0.21:8765",
+        )
+        self.assertEqual(config.api.gateway.status_poll_seconds, 15)
         shown = json.dumps(redact_document(config.document))
         self.assertNotIn("x" * 32, shown)
+        self.assertNotIn("shared-bootstrap-key", shown)
 
     def test_api_runtime_paths_are_rejected(self) -> None:
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))

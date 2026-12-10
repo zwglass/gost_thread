@@ -101,6 +101,9 @@ class MiningStatus:
 
     services: tuple[ServiceStatus, ...]
     queried_at: datetime
+    node_id: str | None = None
+    active_pool: str | None = None
+    active_miner: str | None = None
 
     def service(self, name: str) -> ServiceStatus | None:
         """Return one queried service by name."""
@@ -159,6 +162,9 @@ class MiningStatus:
             "gost_server_running": self.gost_server_running,
             "all_services_running": self.all_services_running,
             "services": [service.to_dict() for service in self.services],
+            "node_id": self.node_id,
+            "active_pool": self.active_pool,
+            "active_miner": self.active_miner,
         }
 
 

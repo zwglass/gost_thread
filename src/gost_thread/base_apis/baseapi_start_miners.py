@@ -36,6 +36,8 @@ from gost_thread.base_apis.baseapi_service_control import (
 from gost_thread.base_apis.baseapi_status import ServiceStatus
 
 ProfileSwitcher = Callable[..., ProfileSwitchResult]
+NodeEnroller = Callable[..., Any]
+NodeAPIRuntime = Any
 
 
 class MinerStartStatus(StrEnum):
@@ -56,6 +58,8 @@ class MinerStartResult:
     service_status: ServiceStatus | None = None
     switched_profile: bool = False
     client_restarted: bool = False
+    node_enrolled: bool = False
+    api_started: bool = False
     miner_enabled: bool | None = None
     message: str = ""
     error: str | None = None
@@ -78,6 +82,8 @@ class MinerStartResult:
             ),
             "switched_profile": self.switched_profile,
             "client_restarted": self.client_restarted,
+            "node_enrolled": self.node_enrolled,
+            "api_started": self.api_started,
             "miner_enabled": self.miner_enabled,
             "message": self.message,
             "error": self.error,
@@ -92,11 +98,15 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         self,
         *,
         profile_switcher: ProfileSwitcher | None = None,
+        node_enroller: NodeEnroller | None = None,
+        api_runtime: NodeAPIRuntime | None = None,
         config_dir: str | os.PathLike[str] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.profile_switcher = profile_switcher
+        self.node_enroller = node_enroller
+        self.api_runtime = api_runtime
         self.profile_config_dir = config_dir
 
     def start_miner(
@@ -109,10 +119,32 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         """Start the miner, optionally switching to ``pool`` and ``miner`` first."""
 
         options = tuple(miner_args)
+        node_enrolled = False
+        api_started = False
         try:
             self._validate_profile_options(pool, miner, options)
         except InvalidMinerServiceArgumentError as exc:
             return self._failure(str(exc))
+
+        if self.node_enroller is not None:
+            try:
+                enrollment = self.node_enroller()
+            except Exception as exc:
+                return self._failure(
+                    f"Unable to enroll node: {exc}",
+                )
+            node_enrolled = bool(
+                getattr(enrollment, "enrolled", False)
+            )
+
+        if self.api_runtime is not None:
+            api_error = self.api_runtime.start_api()
+            if api_error:
+                return self._failure(
+                    f"Unable to start node API: {api_error}",
+                    node_enrolled=node_enrolled,
+                )
+            api_started = True
 
         switched_profile = pool is not None
         client_restarted = False
@@ -122,6 +154,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 return self._failure(
                     error or "Unable to switch the miner profile",
                     switched_profile=True,
+                    node_enrolled=node_enrolled,
+                    api_started=api_started,
                 )
 
             _, start_result = self.restart_client()
@@ -134,6 +168,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                     ),
                     switched_profile=True,
                     client_restarted=True,
+                    node_enrolled=node_enrolled,
+                    api_started=api_started,
                 )
 
         client_ready, readiness_error = self.client_is_ready()
@@ -149,6 +185,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                         ),
                         switched_profile=switched_profile,
                         client_restarted=True,
+                        node_enrolled=node_enrolled,
+                        api_started=api_started,
                     )
 
                 client_ready, readiness_error = self.client_is_ready()
@@ -159,6 +197,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                     or f"{self.client_service_name} is not ready",
                     switched_profile=switched_profile,
                     client_restarted=client_restarted,
+                    node_enrolled=node_enrolled,
+                    api_started=api_started,
                 )
 
         if not self.service_exists(self.service_name):
@@ -167,6 +207,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 service=self.service_name,
                 switched_profile=switched_profile,
                 client_restarted=client_restarted,
+                node_enrolled=node_enrolled,
+                api_started=api_started,
                 message=f"{self.service_name} is not installed",
                 error=f"{self.service_name} is not installed",
             )
@@ -180,6 +222,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 ),
                 switched_profile=switched_profile,
                 client_restarted=client_restarted,
+                node_enrolled=node_enrolled,
+                api_started=api_started,
             )
 
         start_result = self.run_systemctl("start", self.service_name)
@@ -193,6 +237,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 service_status=service_status,
                 switched_profile=switched_profile,
                 client_restarted=client_restarted,
+                node_enrolled=node_enrolled,
+                api_started=api_started,
                 miner_enabled=miner_enabled,
                 message=f"Unable to start {self.service_name}",
                 error=self._command_error(
@@ -212,6 +258,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 service_status=service_status,
                 switched_profile=switched_profile,
                 client_restarted=client_restarted,
+                node_enrolled=node_enrolled,
+                api_started=api_started,
                 miner_enabled=miner_enabled,
                 message=f"{self.service_name} did not start",
                 error=error,
@@ -223,6 +271,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
             service_status=service_status,
             switched_profile=switched_profile,
             client_restarted=client_restarted,
+            node_enrolled=node_enrolled,
+            api_started=api_started,
             miner_enabled=miner_enabled,
             message=f"Started {self.service_name}",
         )
@@ -305,12 +355,16 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         *,
         switched_profile: bool = False,
         client_restarted: bool = False,
+        node_enrolled: bool = False,
+        api_started: bool = False,
     ) -> MinerStartResult:
         return MinerStartResult(
             status=MinerStartStatus.FAILED,
             service=self.service_name,
             switched_profile=switched_profile,
             client_restarted=client_restarted,
+            node_enrolled=node_enrolled,
+            api_started=api_started,
             message=f"Unable to start {self.service_name}",
             error=error,
         )
@@ -325,6 +379,8 @@ def start_miner(
     use_sudo: bool | None = None,
     runtime_file: str | os.PathLike[str] | None = None,
     profile_switcher: ProfileSwitcher | None = None,
+    node_enroller: NodeEnroller | None = None,
+    api_runtime: NodeAPIRuntime | None = None,
     config_dir: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     client_ready_attempts: int = DEFAULT_CLIENT_READY_ATTEMPTS,
@@ -342,6 +398,8 @@ def start_miner(
         use_sudo=use_sudo,
         runtime_file=runtime_file,
         profile_switcher=profile_switcher,
+        node_enroller=node_enroller,
+        api_runtime=api_runtime,
         config_dir=config_dir,
         timeout=timeout,
         client_ready_attempts=client_ready_attempts,
@@ -367,6 +425,8 @@ def start_miners(
     use_sudo: bool | None = None,
     runtime_file: str | os.PathLike[str] | None = None,
     profile_switcher: ProfileSwitcher | None = None,
+    node_enroller: NodeEnroller | None = None,
+    api_runtime: NodeAPIRuntime | None = None,
     config_dir: str | os.PathLike[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     client_ready_attempts: int = DEFAULT_CLIENT_READY_ATTEMPTS,
@@ -384,6 +444,8 @@ def start_miners(
         use_sudo=use_sudo,
         runtime_file=runtime_file,
         profile_switcher=profile_switcher,
+        node_enroller=node_enroller,
+        api_runtime=api_runtime,
         config_dir=config_dir,
         timeout=timeout,
         client_ready_attempts=client_ready_attempts,

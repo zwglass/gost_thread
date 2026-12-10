@@ -1,7 +1,7 @@
 # GOST Thread 身份验证网关
 
 身份验证网关用于“共享前端 + 每个用户多个 GOST Thread 节点”的部署。
-浏览器只访问网关；用户身份由 OIDC 证明，节点身份由一次性配对产生的独立
+浏览器只访问网关；用户身份由 OIDC 证明，节点身份由共享引导密钥产生的独立
 签名密钥证明。
 
 ## 1. 架构
@@ -56,6 +56,9 @@ authorized_party = "ai-platform-web"
 
 [api.gateway]
 url = "https://10.0.0.20:8766"
+enrollment_code = ""
+advertised_endpoint = ""
+status_poll_seconds = 10
 signing_key = "<至少 32 字节随机主密钥>"
 allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
 allow_node_http = false
@@ -77,6 +80,14 @@ openssl rand -hex 32
 
 `api.gateway.signing_key` 用于派生每个节点的独立密钥，必须稳定保存。更换后，
 所有已配对节点都需要重新注册。`config.toml` 包含密钥，权限应保持 `0600`。
+
+`api.gateway.enrollment_code` 是共享引导密钥。网关启动时如果该值为空，会生成
+至少 32 字节的随机密钥、备份配置并原子写回 `config.toml`；如果已有非空值，
+网关不会修改它。共享引导密钥可以重复注册节点，节点与网关的长期认证仍使用
+每个节点独立的签名密钥。
+
+`api.gateway.status_poll_seconds` 控制网关后台拉取节点状态的时间间隔，默认
+10 秒。
 
 `api.gateway.allowed_node_hosts` 是必填的 SSRF 防护配置。支持主机名，
 可以使用 `host` 或 `host:port`；未列入的节点地址无法注册。
@@ -141,9 +152,16 @@ Audience，例如 `gost-thread-gateway`，并将
 `admin`、`operator`、`viewer` 映射成不同的网关权限。当前网关中所有获准的
 OIDC 用户具有相同节点访问权限。
 
-## 4. 创建配对码
+## 4. 共享引导密钥
 
-用户先通过共享前端登录，再请求网关：
+网关首次启动时会自动创建共享引导密钥。也可以预先在
+`config.toml` 中设置一个不少于 32 个字符的高熵随机值。网关重启时只检查是否
+为空，不会替换已有值。
+
+共享引导密钥不通过普通日志输出，`config show` 会脱敏显示。网关和节点使用
+不同的配置文件时，需要通过安全渠道把同一个引导密钥配置到节点。
+
+原有 OIDC 用户可以继续创建一次性节点码，作为兼容入口：
 
 ```http
 POST /api/v1/gateway/enrollment-codes
@@ -157,11 +175,13 @@ Content-Type: application/json
 }
 ```
 
-响应中的 `code` 只能使用一次。
+响应中的 `code` 只能使用一次。节点默认使用配置中的共享引导密钥；共享密钥
+注册同一名称和 endpoint 的节点时会刷新现有记录，不产生重复节点。
 
 ## 5. 节点注册
 
-先在目标电脑的 `config.toml` 中设置 node 角色和网关地址，配置中不保存节点凭据：
+在目标电脑的 `config.toml` 中设置 node 角色、网关地址、共享引导密钥和节点
+对外地址：
 
 ```toml
 [api]
@@ -173,20 +193,32 @@ use_sudo = false
 
 [api.gateway]
 url = "https://10.0.0.20:8766"
+enrollment_code = "<与网关一致的共享引导密钥>"
+advertised_endpoint = "https://10.0.0.21:8765"
+allow_node_http = false
 ```
 
-然后执行注册：
+启动矿工即可完成首次注册、启动节点 FastAPI 和启动矿工：
 
 ```bash
-uv run gost-thread gateway enroll \
+sudo uv run gost-thread miners start \
+  --pool peryn \
+  --miner onezerominer \
   --config-dir /etc/gost-thread \
-  --code '<一次性配对码>' \
-  --name worker-a \
-  --endpoint https://10.0.0.21:8765
+  --project-dir /opt/gost_thread
 ```
 
-命令从 `/etc/gost-thread/config.toml` 的 `[api.gateway].url` 获取网关地址；
-`--gateway` 仅作为临时覆盖。
+`miners start` 会依次：
+
+1. 读取 `[api.gateway]` 中的配置；
+2. 调用 `POST /api/v1/gateway/enroll` 注册或刷新本机 endpoint；
+3. 原子写入 `node-auth.toml`；
+4. 安装、启用并启动 `gost-thread-api.service`；
+5. 检查节点 API `/health`；
+6. 启动 GOST client 和矿工。
+
+共享引导密钥允许后续 `miners start` 再次刷新节点地址；节点每次仍使用网关
+派生出的稳定独立签名密钥。
 
 命令会调用：
 
@@ -200,7 +232,7 @@ POST /api/v1/gateway/enroll
 schema_version = 1
 gateway_url = "https://10.0.0.20:8766"
 node_id = "<网关分配>"
-signing_key = "<一次性返回的节点密钥>"
+signing_key = "<网关派生的节点独立签名密钥>"
 ```
 
 文件默认路径由 `PathLayout.node_auth_file` 决定，通常是对应
@@ -213,11 +245,10 @@ signing_key = "<一次性返回的节点密钥>"
 
 `node-auth.toml` 和 `config.toml` 的权限都应保持为 `0600`。
 
-启动：
+节点 API 的 systemd 服务由 `miners start` 管理。也可以单独启动 FastAPI：
 
 ```bash
-uv run gost-thread api serve \
-  --scope system
+uv run gost-thread api serve --scope system
 ```
 
 `GOST_THREAD_MINER_DOWNLOAD_SOURCE` 支持 `gateway`、`github` 和 `auto`。
@@ -233,20 +264,46 @@ HTTPS。
 ```text
 GET    /api/v1/gateway/me
 GET    /api/v1/gateway/nodes
+GET    /api/v1/gateway/miner-statuses
+GET    /api/v1/gateway/nodes/{node_id}/status
 GET    /api/v1/auth/verified-ips
 GET    /api/v1/gateway/miners/{miner_id}/release
 GET    /api/v1/gateway/miners/{miner_id}/artifacts/{digest}
 POST   /api/v1/gateway/enrollment-codes
+POST   /api/v1/gateway/nodes/{node_id}/miners/start
+POST   /api/v1/gateway/nodes/{node_id}/miners/stop
+POST   /api/v1/gateway/nodes/{node_id}/miners/restart
 DELETE /api/v1/gateway/nodes/{node_id}
 *      /api/v1/gateway/nodes/{node_id}/proxy/{path}
 ```
 
-例如查询任意已验证节点的状态：
+网关后台会按 `status_poll_seconds` 主动签名请求每个活动节点的
+`/api/v1/status`，并把结果写入网关数据库。前端一次查询所有节点的矿机状态：
 
 ```http
-GET /api/v1/gateway/nodes/<node_id>/proxy/status
+GET /api/v1/gateway/miner-statuses
 Authorization: Bearer <Access Token>
 ```
+
+也可以立即刷新一个节点：
+
+```http
+GET /api/v1/gateway/nodes/<node_id>/status
+Authorization: Bearer <Access Token>
+```
+
+前端启动矿工：
+
+```http
+POST /api/v1/gateway/nodes/<node_id>/miners/start
+Authorization: Bearer <Access Token>
+Content-Type: application/json
+
+{"pool": "peryn", "miner": "onezerominer"}
+```
+
+网关使用数据库中保存的 endpoint 和节点签名转发命令，前端不需要也不能提供
+矿机 IP。
 
 网关不会直接使用前端提供的 URL。它只根据已注册的 `node_id` 查询数据库地址，
 并允许任意通过 OIDC 验证的用户访问当前状态为 `active` 的节点。

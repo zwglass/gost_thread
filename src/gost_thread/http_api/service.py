@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from gost_thread.base_apis.baseapi_diagnostics import (
@@ -39,6 +40,7 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileValidationResult,
 )
 from gost_thread.http_api.settings import APISettings
+from gost_thread.config import ConfigError, load_runtime_state
 
 GOST_SERVICES = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
 
@@ -83,7 +85,7 @@ class HTTPAPIService:
         self,
         service_names: Sequence[str] | None = None,
     ) -> MiningStatus:
-        return get_mining_status(
+        status = get_mining_status(
             service_names=(
                 DEFAULT_SERVICE_NAMES
                 if service_names is None
@@ -91,6 +93,18 @@ class HTTPAPIService:
             ),
             systemctl_command=self.settings.systemctl_command,
             timeout=min(self.settings.timeout, 10.0),
+        )
+        try:
+            runtime = load_runtime_state(
+                self.settings.config_dir / "runtime.toml"
+            )
+        except ConfigError:
+            runtime = None
+        return replace(
+            status,
+            node_id=self.settings.node_id,
+            active_pool=None if runtime is None else runtime.active_pool,
+            active_miner=None if runtime is None else runtime.active_miner,
         )
 
     def services_status(self) -> MiningStatus:

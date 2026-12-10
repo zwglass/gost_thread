@@ -187,6 +187,66 @@ class BaseApiStartMinersTests(unittest.TestCase):
             ],
         )
 
+    def test_enrolls_and_starts_api_before_preparing_miner(self) -> None:
+        events: list[str] = []
+        enrollment = mock.Mock(enrolled=True)
+        api_runtime = mock.Mock()
+        api_runtime.start_api.side_effect = lambda: events.append("api")
+
+        def enroller() -> Any:
+            events.append("enroll")
+            return enrollment
+
+        original_client_is_ready = BaseApiStartMiners.client_is_ready
+
+        def client_is_ready(self: BaseApiStartMiners) -> tuple[bool, None]:
+            events.append("client")
+            return original_client_is_ready(self)
+
+        api = BaseApiStartMiners(
+            use_sudo=False,
+            runtime_file=self.runtime_file,
+            node_enroller=enroller,
+            api_runtime=api_runtime,
+            command_runner=self.command_runner,
+            status_provider=self.status_provider_factory(),
+            tcp_probe=lambda _host, _port: True,
+        )
+
+        with mock.patch.object(
+            BaseApiStartMiners,
+            "client_is_ready",
+            client_is_ready,
+        ):
+            result = api.start_miner()
+
+        self.assertTrue(result.succeeded)
+        self.assertTrue(result.node_enrolled)
+        self.assertTrue(result.api_started)
+        self.assertEqual(events[:3], ["enroll", "api", "client"])
+        api_runtime.start_api.assert_called_once_with()
+
+    def test_api_start_failure_prevents_miner_start(self) -> None:
+        api_runtime = mock.Mock()
+        api_runtime.start_api.return_value = "health check failed"
+        api = BaseApiStartMiners(
+            use_sudo=False,
+            runtime_file=self.runtime_file,
+            api_runtime=api_runtime,
+            command_runner=self.command_runner,
+            status_provider=self.status_provider_factory(),
+            tcp_probe=lambda _host, _port: True,
+        )
+
+        result = api.start_miner()
+
+        self.assertFalse(result.succeeded)
+        self.assertIn("node API", result.error or "")
+        self.assertNotIn(
+            ("systemctl", "start", MINER_SERVICE),
+            self.commands,
+        )
+
     def test_unreachable_pool_prevents_miner_start(self) -> None:
         sleeps: list[float] = []
         api = BaseApiStartMiners(

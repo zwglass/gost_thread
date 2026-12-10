@@ -21,6 +21,7 @@ from gost_thread.base_apis.baseapi_status import (
     MiningStatus,
     ServiceStatus,
 )
+from gost_thread.base_apis.baseapi_node_runtime import NodeEnrollmentResult
 from gost_thread.base_apis.baseapi_switch_profile import ProfileSwitchResult
 from gost_thread.cli import main
 
@@ -312,6 +313,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(settings.oidc_issuer, "https://id.example.com/realms/main")
         self.assertEqual(settings.gateway_allowed_node_hosts, ("10.0.0.21",))
         self.assertEqual(settings.systemctl_command, "/usr/bin/systemctl")
+        persisted = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        enrollment_code = persisted["api"]["gateway"]["enrollment_code"]
+        self.assertGreaterEqual(len(enrollment_code), 32)
+        self.assertEqual(
+            settings.gateway_enrollment_code,
+            enrollment_code,
+        )
         uvicorn_run.assert_called_once_with(
             create_app.return_value,
             host="0.0.0.0",
@@ -441,6 +449,89 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertIn("node-auth.toml", stderr)
+
+    def test_miners_start_bootstraps_api_from_node_config(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "role": "node",
+                "host": "0.0.0.0",
+                "port": 8765,
+                "scope": "user",
+                "use_sudo": False,
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "url": "https://gateway.example.com:8766",
+                "enrollment_code": "shared-" + "k" * 32,
+                "advertised_endpoint": "https://10.0.0.21:8765",
+            }
+        )
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+        enrollment = NodeEnrollmentResult(
+            node_id="node-123",
+            gateway_url="https://gateway.example.com:8766",
+            node_auth_file=self.config_dir / "node-auth.toml",
+            enrolled=True,
+        )
+        api_runtime = mock.Mock()
+        api_runtime.start_api.return_value = None
+
+        with (
+            mock.patch(
+                "gost_thread.cli.ensure_node_enrollment",
+                return_value=enrollment,
+            ) as enroll,
+            mock.patch(
+                "gost_thread.cli.BaseApiNodeRuntime",
+                return_value=api_runtime,
+            ) as runtime_class,
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners._switch_profile",
+                return_value=(True, None),
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners.restart_client",
+                return_value=(mock.Mock(succeeded=True), mock.Mock(succeeded=True)),
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners.client_is_ready",
+                return_value=(True, None),
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners.service_exists",
+                return_value=True,
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners.run_systemctl",
+                return_value=mock.Mock(succeeded=True),
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiStartMiners.get_service_status",
+                return_value=running_service("pearl-miner.service"),
+            ),
+        ):
+            code, stdout, stderr = run_cli(
+                "miners",
+                "start",
+                "--pool",
+                "peryn",
+                "--miner",
+                "onezerominer",
+                "--config-dir",
+                str(self.config_dir),
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("Started pearl-miner.service", stdout)
+        self.assertEqual(stderr, "")
+        enroll.assert_called_once()
+        api_runtime.start_api.assert_called_once_with()
+        self.assertEqual(runtime_class.call_args.kwargs["api_port"], 8765)
 
     def test_gateway_enroll_writes_private_node_authentication(self) -> None:
         credentials = self.config_dir / "node-auth.toml"

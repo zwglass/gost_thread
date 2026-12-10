@@ -32,6 +32,9 @@ authorized_party = ""
 
 [api.gateway]
 url = ""
+enrollment_code = ""
+advertised_endpoint = ""
+status_poll_seconds = 10
 signing_key = ""
 allowed_node_hosts = []
 allow_node_http = false

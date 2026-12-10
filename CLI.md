@@ -61,7 +61,11 @@ sudo uv run gost-thread services restart gost-client.service
 
 The gateway role and `api serve` launch options are read from the `[api]`
 section of `config.toml`. Command-line options remain explicit overrides.
-Enroll another computer with a one-time code:
+Nodes normally enroll during `miners start` with the shared
+`api.gateway.enrollment_code` and `api.gateway.advertised_endpoint` values
+from `config.toml`.
+
+The explicit compatibility command can still enroll one computer:
 
 ```bash
 uv run gost-thread gateway enroll \

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import secrets
 import socket
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -71,6 +72,7 @@ from gost_thread.http_api.gateway_store import (
     InvalidEnrollmentCode,
     NodeRecord,
     NodeNotFound,
+    NodeStatusSnapshot,
     UserRecord,
 )
 from gost_thread.http_api.models import (
@@ -556,6 +558,120 @@ def _gateway_user_record(request: Request) -> UserRecord:
     return state.gateway_store.upsert_user(principal)
 
 
+async def _refresh_node_status(
+    state: APIState,
+    client: httpx.AsyncClient,
+    node: NodeRecord,
+    *,
+    actor_identity: str = "gateway-status-poller",
+) -> NodeStatusSnapshot:
+    store = state.gateway_store
+    assert store is not None
+    target = "/api/v1/status"
+    signed = sign_request(
+        secret=derive_node_signing_key(
+            state.settings.gateway_signing_key or "",
+            node.id,
+        ),
+        method="GET",
+        target=target,
+        body=b"",
+        node_id=node.id,
+        user_identity=actor_identity,
+    )
+    observed_at = datetime.now(UTC).isoformat()
+    try:
+        response = await client.get(
+            f"{node.endpoint.rstrip('/')}{target}",
+            headers={
+                "User-Agent": "gost-thread-gateway-status",
+                **signed.headers,
+            },
+        )
+        response.raise_for_status()
+        document = response.json()
+        if not document.get("ok") or not isinstance(document.get("data"), dict):
+            raise ValueError("node returned an invalid status envelope")
+    except (httpx.HTTPError, ValueError) as exc:
+        return store.store_node_status(
+            node.id,
+            observed_at=observed_at,
+            reachable=False,
+            error=str(exc),
+        )
+    store.touch_node(node.id)
+    return store.store_node_status(
+        node.id,
+        observed_at=observed_at,
+        reachable=True,
+        payload=document["data"],
+    )
+
+
+async def _refresh_gateway_statuses(
+    state: APIState,
+    client: httpx.AsyncClient,
+) -> tuple[NodeStatusSnapshot, ...]:
+    store = state.gateway_store
+    assert store is not None
+    nodes = tuple(
+        node
+        for node in store.list_nodes()
+        if node.status == "active" and node.revoked_at is None
+    )
+    semaphore = asyncio.Semaphore(8)
+
+    async def refresh(node: NodeRecord) -> NodeStatusSnapshot:
+        async with semaphore:
+            return await _refresh_node_status(state, client, node)
+
+    return tuple(await asyncio.gather(*(refresh(node) for node in nodes)))
+
+
+async def _gateway_status_loop(
+    state: APIState,
+    client: httpx.AsyncClient,
+) -> None:
+    while True:
+        try:
+            await _refresh_gateway_statuses(state, client)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(state.settings.gateway_status_poll_seconds)
+
+
+def _status_response_data(
+    store: GatewayStore,
+    snapshots: tuple[NodeStatusSnapshot, ...],
+) -> list[dict[str, Any]]:
+    by_node = {snapshot.node_id: snapshot for snapshot in snapshots}
+    result: list[dict[str, Any]] = []
+    for node in store.list_nodes():
+        if node.status != "active" or node.revoked_at is not None:
+            continue
+        snapshot = by_node.get(node.id)
+        payload = {} if snapshot is None else snapshot.payload
+        result.append(
+            {
+                **node.to_dict(),
+                "observed_at": (
+                    None if snapshot is None else snapshot.observed_at
+                ),
+                "reachable": (
+                    False if snapshot is None else snapshot.reachable
+                ),
+                "error": None if snapshot is None else snapshot.error,
+                "active_pool": payload.get("active_pool"),
+                "active_miner": payload.get("active_miner"),
+                "mining_running": payload.get("mining_running", False),
+                "services": payload.get("services", []),
+            }
+        )
+    return result
+
+
 def create_app(
     settings: APISettings | None = None,
     *,
@@ -606,6 +722,13 @@ def create_app(
                 "GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS"
             )
         if (
+            selected_settings.gateway_enrollment_code is not None
+            and len(selected_settings.gateway_enrollment_code) < 32
+        ):
+            raise ValueError(
+                "gateway enrollment_code must contain at least 32 characters"
+            )
+        if (
             not selected_settings.cors_origins
             or "*" in selected_settings.cors_origins
         ):
@@ -622,6 +745,36 @@ def create_app(
             raise ValueError(
                 "gateway role requires OIDC or a local API token"
             )
+    gateway_status_client = gateway_http_client
+    gateway_status_task: asyncio.Task[None] | None = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> Any:
+        nonlocal gateway_status_client, gateway_status_task
+        if selected_settings.role is APIRole.GATEWAY:
+            if gateway_status_client is None:
+                gateway_status_client = httpx.AsyncClient(
+                    timeout=selected_settings.timeout,
+                    follow_redirects=False,
+                )
+            gateway_status_task = asyncio.create_task(
+                _gateway_status_loop(
+                    _app.state.api,
+                    gateway_status_client,
+                )
+            )
+        try:
+            yield
+        finally:
+            if gateway_status_task is not None:
+                gateway_status_task.cancel()
+                try:
+                    await gateway_status_task
+                except asyncio.CancelledError:
+                    pass
+            if gateway_http_client is None and gateway_status_client is not None:
+                await gateway_status_client.aclose()
+
     if selected_settings.role is APIRole.NODE and (
         selected_settings.node_id is None
         or selected_settings.node_signing_key is None
@@ -634,6 +787,7 @@ def create_app(
     app = FastAPI(
         title="GOST Thread API",
         version=__version__,
+        lifespan=lifespan,
         description=(
             "Local-first management API for GOST relay, Pearl miners, "
             "profiles, diagnostics, and systemd services."
@@ -753,14 +907,30 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        try:
-            node, owner_user_id = state.gateway_store.consume_enrollment_code(
-                body.code,
-                name=body.name,
-                endpoint=endpoint,
+        configured_key = state.settings.gateway_enrollment_code
+        if configured_key is not None and secrets.compare_digest(
+            body.code,
+            configured_key,
+        ):
+            node, owner_user_id = (
+                state.gateway_store.enroll_with_shared_key(
+                    name=body.name,
+                    endpoint=endpoint,
+                )
             )
-        except InvalidEnrollmentCode as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            enrollment_method = "shared-key"
+        else:
+            try:
+                node, owner_user_id = (
+                    state.gateway_store.consume_enrollment_code(
+                        body.code,
+                        name=body.name,
+                        endpoint=endpoint,
+                    )
+                )
+            except InvalidEnrollmentCode as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            enrollment_method = "one-time-code"
         signing_key = derive_node_signing_key(
             state.settings.gateway_signing_key,
             node.id,
@@ -783,6 +953,7 @@ def create_app(
                 "gateway_url": state.settings.gateway_url,
                 "node_id": node.id,
                 "node_signing_key": signing_key,
+                "enrollment_method": enrollment_method,
             },
             status_code=201,
         )
@@ -928,6 +1099,44 @@ def create_app(
             return _ok(
                 request,
                 [node.to_dict() for node in store.list_nodes()],
+            )
+
+        async def _current_statuses(
+            request: Request,
+        ) -> tuple[NodeStatusSnapshot, ...]:
+            nonlocal gateway_status_client
+            state = _state(request)
+            owns_client = gateway_status_client is None
+            if gateway_status_client is None:
+                gateway_status_client = httpx.AsyncClient(
+                    timeout=state.settings.timeout,
+                    follow_redirects=False,
+                )
+            try:
+                return await _refresh_gateway_statuses(
+                    state,
+                    gateway_status_client,
+                )
+            finally:
+                if owns_client:
+                    await gateway_status_client.aclose()
+                    gateway_status_client = None
+
+        @gateway_router.get(
+            "/gateway/miner-statuses",
+            tags=["gateway"],
+        )
+        async def gateway_miner_statuses(request: Request) -> JSONResponse:
+            _gateway_user_record(request)
+            store = _state(request).gateway_store
+            assert store is not None
+            snapshots = await _current_statuses(request)
+            return _ok(
+                request,
+                {
+                    "queried_at": datetime.now(UTC).isoformat(),
+                    "nodes": _status_response_data(store, snapshots),
+                },
             )
 
         @gateway_router.get("/auth/verified-ips", tags=["gateway"])
@@ -1156,6 +1365,104 @@ def create_app(
                 content=upstream.content,
                 status_code=upstream.status_code,
                 headers=propagated,
+            )
+
+        async def _miner_command(
+            request: Request,
+            node_id: str,
+            command: str,
+        ) -> Response:
+            state = _state(request)
+            response = await proxy_node_request(
+                request,
+                node_id,
+                f"miners/{command}",
+            )
+            if response.status_code < 400:
+                store = state.gateway_store
+                assert store is not None
+                node = store.get_node(node_id)
+                client = gateway_status_client or httpx.AsyncClient(
+                    timeout=state.settings.timeout,
+                    follow_redirects=False,
+                )
+                try:
+                    await _refresh_node_status(
+                        _state(request),
+                        client,
+                        node,
+                        actor_identity=request.state.principal.identity,
+                    )
+                finally:
+                    if gateway_status_client is None:
+                        await client.aclose()
+            return response
+
+        @gateway_router.post(
+            "/gateway/nodes/{node_id}/miners/start",
+            tags=["gateway"],
+        )
+        async def gateway_start_miner(
+            request: Request,
+            node_id: str,
+        ) -> Response:
+            _gateway_user_record(request)
+            return await _miner_command(request, node_id, "start")
+
+        @gateway_router.post(
+            "/gateway/nodes/{node_id}/miners/stop",
+            tags=["gateway"],
+        )
+        async def gateway_stop_miner(
+            request: Request,
+            node_id: str,
+        ) -> Response:
+            _gateway_user_record(request)
+            return await _miner_command(request, node_id, "stop")
+
+        @gateway_router.post(
+            "/gateway/nodes/{node_id}/miners/restart",
+            tags=["gateway"],
+        )
+        async def gateway_restart_miner(
+            request: Request,
+            node_id: str,
+        ) -> Response:
+            _gateway_user_record(request)
+            return await _miner_command(request, node_id, "restart")
+
+        @gateway_router.get(
+            "/gateway/nodes/{node_id}/status",
+            tags=["gateway"],
+        )
+        async def gateway_node_status(
+            request: Request,
+            node_id: str,
+        ) -> JSONResponse:
+            _gateway_user_record(request)
+            state = _state(request)
+            store = state.gateway_store
+            assert store is not None
+            node = store.get_node(node_id)
+            if node.status != "active" or node.revoked_at is not None:
+                raise HTTPException(status_code=409, detail="node is revoked")
+            client = gateway_status_client or httpx.AsyncClient(
+                timeout=state.settings.timeout,
+                follow_redirects=False,
+            )
+            try:
+                snapshot = await _refresh_node_status(
+                    state,
+                    client,
+                    node,
+                    actor_identity=request.state.principal.identity,
+                )
+            finally:
+                if gateway_status_client is None:
+                    await client.aclose()
+            return _ok(
+                request,
+                _status_response_data(store, (snapshot,))[0],
             )
 
     router = APIRouter(
