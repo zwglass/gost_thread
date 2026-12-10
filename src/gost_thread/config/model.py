@@ -11,7 +11,14 @@ from typing import Any, Final
 
 APP_CONFIG_SCHEMA_VERSION: Final = 1
 
-_SECRET_KEYS: Final = {"password", "token", "remote_relay", "listen"}
+_SECRET_KEYS: Final = {
+    "api_token",
+    "password",
+    "signing_key",
+    "token",
+    "remote_relay",
+    "listen",
+}
 _SENSITIVE_ARGUMENT_FLAGS: Final = {
     "--wallet",
     "--password",
@@ -45,6 +52,52 @@ class GostClientConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class APIOIDCConfig:
+    issuer: str = ""
+    audience: str = ""
+    jwks_url: str = ""
+    algorithms: tuple[str, ...] = ("RS256",)
+    roles_claim: str = "groups"
+    required_roles: tuple[str, ...] = ()
+    authorized_party: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class APIGatewayConfig:
+    url: str = ""
+    signing_key: str = ""
+    allowed_node_hosts: tuple[str, ...] = ()
+    allow_node_http: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class APIConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    log_level: str = "info"
+    access_log: bool = True
+    role: str = "standalone"
+    scope: str = "user"
+    use_sudo: bool | None = None
+    systemctl: str = ""
+    timeout: float = 60.0
+    signature_max_age: float = 60.0
+    cors_origins: tuple[str, ...] = ("*",)
+    api_token: str = ""
+    oidc: APIOIDCConfig = field(default_factory=APIOIDCConfig)
+    gateway: APIGatewayConfig = field(default_factory=APIGatewayConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class NodeAuthConfig:
+    schema_version: int
+    gateway_url: str
+    node_id: str
+    signing_key: str
+    document: Mapping[str, Any] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class ProfileConfig:
     name: str
     target_host: str
@@ -61,6 +114,7 @@ class AppConfig:
     non_chain_address: str
     server: GostServerConfig
     client: GostClientConfig
+    api: APIConfig
     profiles: Mapping[str, ProfileConfig]
     gpus: Mapping[str, Mapping[str, int]]
     document: Mapping[str, Any] = field(repr=False)
@@ -154,6 +208,7 @@ def parse_app_config(
     _reject_path_keys(client, f"{label}:gost.client")
     profiles_raw = _table(document, "profiles", label, required=True)
     gpus_raw = _table(document, "gpus", label, required=False)
+    api_raw = _table(document, "api", label, required=False)
 
     profiles: dict[str, ProfileConfig] = {}
     for name, value in profiles_raw.items():
@@ -248,11 +303,195 @@ def parse_app_config(
                 f"{label}:gost.client.remote_relay",
             ),
         ),
+        api=_parse_api_config(api_raw, label),
         profiles=profiles,
         gpus=gpus,
         document=copy.deepcopy(dict(document)),
     )
     return result
+
+
+def _parse_api_config(
+    api: Mapping[str, Any],
+    label: str,
+) -> APIConfig:
+    prefix = f"{label}:api"
+    _reject_keys(
+        api,
+        {
+            "config_dir",
+            "data_dir",
+            "database",
+            "gateway_db",
+            "miners_dir",
+            "paths",
+            "project_dir",
+            "state_dir",
+            "systemd_dir",
+        },
+        prefix,
+    )
+    oidc = _table(api, "oidc", prefix, required=False)
+    gateway = _table(api, "gateway", prefix, required=False)
+    _reject_keys(
+        gateway,
+        {"db", "database", "file", "gateway_db", "path", "sqlite"},
+        f"{prefix}.gateway",
+    )
+    if "node" in api:
+        raise ConfigValidationError(
+            f"{prefix}.node is not supported; move node credentials to "
+            "node-auth.toml"
+        )
+
+    role = (
+        _optional_str(api.get("role"), f"{prefix}.role").strip()
+        or "standalone"
+    )
+    if role not in {"standalone", "gateway", "node"}:
+        raise ConfigValidationError(
+            f"{prefix}.role must be standalone, gateway, or node"
+        )
+    scope = _optional_str(api.get("scope"), f"{prefix}.scope").strip() or "user"
+    if scope not in {"user", "system"}:
+        raise ConfigValidationError(f"{prefix}.scope must be user or system")
+    log_level = (
+        _optional_str(api.get("log_level"), f"{prefix}.log_level").strip()
+        or "info"
+    )
+    if log_level not in {
+        "critical",
+        "error",
+        "warning",
+        "info",
+        "debug",
+        "trace",
+    }:
+        raise ConfigValidationError(
+            f"{prefix}.log_level contains an unsupported level"
+        )
+
+    port = _optional_port(api.get("port"), f"{prefix}.port")
+    cors_value = api.get("cors_origins")
+    cors_origins = (
+        ("*",)
+        if cors_value is None
+        else _string_list(
+            cors_value,
+            f"{prefix}.cors_origins",
+            allow_empty=True,
+        )
+    )
+
+    return APIConfig(
+        host=(
+            _optional_str(api.get("host"), f"{prefix}.host").strip()
+            or "127.0.0.1"
+        ),
+        port=port if port is not None else 8765,
+        log_level=log_level,
+        access_log=bool(
+            _optional_bool(
+                api.get("access_log"),
+                f"{prefix}.access_log",
+                default=True,
+            )
+        ),
+        role=role,
+        scope=scope,
+        use_sudo=_optional_bool(
+            api.get("use_sudo"),
+            f"{prefix}.use_sudo",
+            default=None,
+        ),
+        systemctl=_optional_str(
+            api.get("systemctl"),
+            f"{prefix}.systemctl",
+        ),
+        timeout=_positive_float(
+            api.get("timeout"),
+            f"{prefix}.timeout",
+            default=60.0,
+        ),
+        signature_max_age=_positive_float(
+            api.get("signature_max_age"),
+            f"{prefix}.signature_max_age",
+            default=60.0,
+        ),
+        cors_origins=cors_origins,
+        api_token=_optional_str(
+            api.get("api_token"),
+            f"{prefix}.api_token",
+        ),
+        oidc=APIOIDCConfig(
+            issuer=_optional_str(
+                oidc.get("issuer"),
+                f"{prefix}.oidc.issuer",
+            ),
+            audience=_optional_str(
+                oidc.get("audience"),
+                f"{prefix}.oidc.audience",
+            ),
+            jwks_url=_optional_str(
+                oidc.get("jwks_url"),
+                f"{prefix}.oidc.jwks_url",
+            ),
+            algorithms=(
+                _string_list(
+                    oidc.get("algorithms"),
+                    f"{prefix}.oidc.algorithms",
+                )
+                if "algorithms" in oidc
+                else ("RS256",)
+            ),
+            roles_claim=(
+                _optional_str(
+                    oidc.get("roles_claim"),
+                    f"{prefix}.oidc.roles_claim",
+                ).strip()
+                or "groups"
+            ),
+            required_roles=(
+                _string_list(
+                    oidc.get("required_roles"),
+                    f"{prefix}.oidc.required_roles",
+                    allow_empty=True,
+                )
+                if "required_roles" in oidc
+                else ()
+            ),
+            authorized_party=_optional_str(
+                oidc.get("authorized_party"),
+                f"{prefix}.oidc.authorized_party",
+            ),
+        ),
+        gateway=APIGatewayConfig(
+            url=_optional_str(
+                gateway.get("url"),
+                f"{prefix}.gateway.url",
+            ),
+            signing_key=_optional_str(
+                gateway.get("signing_key"),
+                f"{prefix}.gateway.signing_key",
+            ),
+            allowed_node_hosts=(
+                _string_list(
+                    gateway.get("allowed_node_hosts"),
+                    f"{prefix}.gateway.allowed_node_hosts",
+                    allow_empty=True,
+                )
+                if "allowed_node_hosts" in gateway
+                else ()
+            ),
+            allow_node_http=bool(
+                _optional_bool(
+                    gateway.get("allow_node_http"),
+                    f"{prefix}.gateway.allow_node_http",
+                    default=False,
+                )
+            ),
+        ),
+    )
 
 
 def load_miner_catalog(path: Path) -> MinerCatalog:
@@ -321,6 +560,43 @@ def load_miner_catalog(path: Path) -> MinerCatalog:
         miners=tuple(entries),
         document=copy.deepcopy(document),
     )
+
+
+def load_node_auth(path: Path) -> NodeAuthConfig:
+    document = _read_toml(Path(path))
+    label = str(path)
+    _validate_version(document, label)
+    _reject_path_keys(document, label)
+    return NodeAuthConfig(
+        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        gateway_url=_required_str(
+            document.get("gateway_url"),
+            f"{label}:gateway_url",
+        ),
+        node_id=_required_str(
+            document.get("node_id"),
+            f"{label}:node_id",
+        ),
+        signing_key=_required_str(
+            document.get("signing_key"),
+            f"{label}:signing_key",
+        ),
+        document=copy.deepcopy(document),
+    )
+
+
+def node_auth_document(
+    *,
+    gateway_url: str,
+    node_id: str,
+    signing_key: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": APP_CONFIG_SCHEMA_VERSION,
+        "gateway_url": gateway_url,
+        "node_id": node_id,
+        "signing_key": signing_key,
+    }
 
 
 def load_runtime_state(path: Path) -> RuntimeState:
@@ -554,3 +830,32 @@ def _optional_port(value: Any, label: str) -> int | None:
     if not 1 <= port <= 65535:
         raise ConfigValidationError(f"{label} must be between 1 and 65535")
     return port
+
+
+def _optional_bool(
+    value: Any,
+    label: str,
+    *,
+    default: bool | None,
+) -> bool | None:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ConfigValidationError(f"{label} must be a boolean")
+    return value
+
+
+def _positive_float(
+    value: Any,
+    label: str,
+    *,
+    default: float,
+) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigValidationError(f"{label} must be a number")
+    result = float(value)
+    if result <= 0:
+        raise ConfigValidationError(f"{label} must be greater than zero")
+    return result

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -17,7 +18,9 @@ from gost_thread.base_apis.baseapi_switch_profile import (
 from gost_thread.config import (
     load_app_config,
     load_miner_catalog,
+    load_node_auth,
     load_runtime_state,
+    node_auth_document,
     redact_document,
     validate_app_document,
 )
@@ -58,6 +61,109 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertNotIn("bin", config.document["gost"]["server"])
         self.assertNotIn("binary", catalog.document["miners"][0])
         self.assertNotIn("workdir", catalog.document["miners"][0])
+
+    def test_loads_api_runtime_settings_from_toml(self) -> None:
+        document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "0.0.0.0",
+                "port": 8766,
+                "log_level": "debug",
+                "access_log": False,
+                "role": "gateway",
+                "scope": "system",
+                "use_sudo": False,
+                "systemctl": "/usr/bin/systemctl",
+                "timeout": 45,
+                "signature_max_age": 30,
+                "cors_origins": ["https://app.example"],
+            }
+        )
+        document["api"]["oidc"].update(
+            {
+                "issuer": "https://id.example.com/realms/main",
+                "audience": "gost-thread-gateway",
+                "required_roles": ["admin", "operator"],
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "url": "https://gateway.example.com",
+                "signing_key": "x" * 32,
+                "allowed_node_hosts": ["10.0.0.21", "10.0.0.22:8765"],
+            }
+        )
+        self.config_file.write_text(
+            tomli_w.dumps(document),
+            encoding="utf-8",
+        )
+
+        config = load_app_config(self.config_file)
+
+        self.assertEqual(config.api.host, "0.0.0.0")
+        self.assertEqual(config.api.port, 8766)
+        self.assertEqual(config.api.log_level, "debug")
+        self.assertFalse(config.api.access_log)
+        self.assertEqual(config.api.role, "gateway")
+        self.assertEqual(config.api.scope, "system")
+        self.assertFalse(config.api.use_sudo)
+        self.assertEqual(config.api.systemctl, "/usr/bin/systemctl")
+        self.assertEqual(config.api.timeout, 45)
+        self.assertEqual(config.api.signature_max_age, 30)
+        self.assertEqual(
+            config.api.cors_origins,
+            ("https://app.example",),
+        )
+        self.assertEqual(
+            config.api.oidc.required_roles,
+            ("admin", "operator"),
+        )
+        self.assertEqual(
+            config.api.gateway.allowed_node_hosts,
+            ("10.0.0.21", "10.0.0.22:8765"),
+        )
+        shown = json.dumps(redact_document(config.document))
+        self.assertNotIn("x" * 32, shown)
+
+    def test_api_runtime_paths_are_rejected(self) -> None:
+        document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        document["api"]["gateway_db"] = "/tmp/gateway.sqlite3"
+
+        with self.assertRaisesRegex(ValueError, "must not configure"):
+            validate_app_document(document)
+
+    def test_node_authentication_uses_a_separate_toml_file(self) -> None:
+        auth_file = self.root / "node-auth.toml"
+        auth_file.write_text(
+            tomli_w.dumps(
+                node_auth_document(
+                    gateway_url="https://gateway.example.com:8766",
+                    node_id="node-123",
+                    signing_key="derived-secret",
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        auth = load_node_auth(auth_file)
+
+        self.assertEqual(auth.gateway_url, "https://gateway.example.com:8766")
+        self.assertEqual(auth.node_id, "node-123")
+        self.assertEqual(auth.signing_key, "derived-secret")
+        self.assertNotIn(
+            "derived-secret",
+            json.dumps(redact_document(auth.document)),
+        )
+
+    def test_api_node_section_is_rejected(self) -> None:
+        document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        document["api"]["node"] = {
+            "id": "node-123",
+            "signing_key": "derived-secret",
+        }
+
+        with self.assertRaisesRegex(ValueError, "node-auth.toml"):
+            validate_app_document(document)
 
     def test_redaction_masks_secrets_and_sensitive_arguments(self) -> None:
         document = load_app_config(self.config_file).document

@@ -55,12 +55,15 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileSummary,
     ProfileValidationResult,
 )
+from gost_thread.base_utils.config_store import ConfigStore
 from gost_thread.base_utils.paths import PathLayout
 from gost_thread.config import (
     ConfigError,
     load_app_config,
     load_miner_catalog,
+    load_node_auth,
     load_runtime_state,
+    node_auth_document,
     redact_document,
     validate_app_against_catalog,
 )
@@ -293,17 +296,22 @@ def _profile_result_data(result: Any) -> dict[str, Any]:
     }
 
 
-def _add_common_options(parser: argparse.ArgumentParser) -> None:
+def _add_common_options(
+    parser: argparse.ArgumentParser,
+    *,
+    include_config_dir: bool = True,
+) -> None:
     parser.add_argument(
         "--json",
         action="store_true",
         help="print a machine-readable JSON response",
     )
-    parser.add_argument(
-        "--config-dir",
-        type=_absolute_path,
-        help="override the directory containing config.toml and miners.toml",
-    )
+    if include_config_dir:
+        parser.add_argument(
+            "--config-dir",
+            type=_absolute_path,
+            help="override the directory containing config.toml and miners.toml",
+        )
     parser.add_argument(
         "--project-dir",
         type=_absolute_path,
@@ -311,7 +319,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--systemctl",
-        help="systemctl command; defaults to $GOST_THREAD_SYSTEMCTL",
+        help="override the systemctl command",
     )
     parser.add_argument(
         "--timeout",
@@ -624,17 +632,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "serve",
         help="start the FastAPI/Uvicorn server",
     )
-    _add_common_options(api_serve)
+    _add_common_options(api_serve, include_config_dir=False)
     api_serve.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="bind address (default: 127.0.0.1)",
+        help="override the configured bind address",
     )
     api_serve.add_argument(
         "--port",
         type=_port,
-        default=8765,
-        help="bind port (default: 8765)",
+        help="override the configured bind port",
     )
     api_serve.add_argument(
         "--systemd-dir",
@@ -654,13 +660,22 @@ def _build_parser() -> argparse.ArgumentParser:
     api_serve.add_argument(
         "--log-level",
         choices=("critical", "error", "warning", "info", "debug", "trace"),
-        default="info",
+        help="override the configured Uvicorn log level",
     )
-    api_serve.add_argument(
-        "--no-access-log",
+    access_log = api_serve.add_mutually_exclusive_group()
+    access_log.add_argument(
+        "--access-log",
+        dest="access_log",
         action="store_true",
+        help="enable Uvicorn request access logs",
+    )
+    access_log.add_argument(
+        "--no-access-log",
+        dest="access_log",
+        action="store_false",
         help="disable Uvicorn request access logs",
     )
+    api_serve.set_defaults(access_log=None)
     api_serve.set_defaults(handler=_command_api_serve)
 
     gateway = commands.add_parser(
@@ -683,11 +698,21 @@ def _build_parser() -> argparse.ArgumentParser:
     gateway_enroll.add_argument(
         "--config-dir",
         type=_absolute_path,
-        help="directory for the generated node credential file",
+        help="directory containing config.toml and node-auth.toml",
+    )
+    gateway_enroll.add_argument(
+        "--config-file",
+        type=_absolute_path,
+        help="configuration file containing [api.gateway].url",
+    )
+    gateway_enroll.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        help="select platformdirs user or system paths",
     )
     gateway_enroll.add_argument(
         "--gateway",
-        help="gateway URL or IP, defaults to $GOST_THREAD_GATEWAY_URL",
+        help="override [api.gateway].url",
     )
     gateway_enroll.add_argument(
         "--code",
@@ -705,9 +730,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="HTTP API URL reachable by the gateway",
     )
     gateway_enroll.add_argument(
+        "--auth-file",
         "--credentials-file",
+        dest="node_auth_file",
         type=_absolute_path,
-        help="override node-auth.env output path",
+        help="override the PathLayout node-auth.toml path",
     )
     gateway_enroll.set_defaults(handler=_command_gateway_enroll)
 
@@ -1183,15 +1210,37 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     from gost_thread.http_api import APISettings, create_app
     from gost_thread.http_api.settings import APIRole
 
-    settings = APISettings.from_environment(
-        config_dir=args.config_dir,
+    path_layout = PathLayout.from_environment(scope=args.scope)
+    config_file = path_layout.config_file
+    config = load_app_config(config_file)
+    api_config = config.api
+    node_auth = None
+    if api_config.role == "node":
+        if not path_layout.node_auth_file.is_file():
+            raise ValueError(
+                f"node role requires node credentials at "
+                f"{path_layout.node_auth_file}"
+            )
+        node_auth = load_node_auth(path_layout.node_auth_file)
+    settings = APISettings.from_config(
+        api_config,
+        node_auth=node_auth,
+        config_dir=path_layout.config_dir,
         project_dir=args.project_dir,
         systemd_dir=args.systemd_dir,
         miners_dir=args.miners_dir,
-        scope=args.scope,
+        scope=path_layout.scope,
         systemctl_command=args.systemctl,
         use_sudo=False if args.no_sudo else None,
-        timeout=_timeout(args, 60.0),
+        timeout=args.timeout,
+    )
+    host = args.host or api_config.host
+    port = args.port or api_config.port
+    log_level = args.log_level or api_config.log_level
+    access_log = (
+        api_config.access_log
+        if args.access_log is None
+        else args.access_log
     )
     has_remote_identity = (
         settings.role is APIRole.GATEWAY
@@ -1203,20 +1252,20 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         and settings.node_signing_key is not None
     )
     if (
-        args.host not in {"127.0.0.1", "::1", "localhost"}
+        host not in {"127.0.0.1", "::1", "localhost"}
         and settings.api_token is None
         and not has_remote_identity
     ):
         raise ValueError(
             "remote API binding requires OIDC gateway configuration, "
-            "node enrollment, or GOST_THREAD_API_TOKEN"
+            "node enrollment, or api.api_token"
         )
     uvicorn.run(
         create_app(settings),
-        host=args.host,
-        port=args.port,
-        log_level=args.log_level,
-        access_log=not args.no_access_log,
+        host=host,
+        port=port,
+        log_level=log_level,
+        access_log=access_log,
     )
     return 0
 
@@ -1224,24 +1273,26 @@ def _command_api_serve(args: argparse.Namespace) -> int:
 def _command_gateway_enroll(args: argparse.Namespace) -> int:
     import httpx
 
+    config_file = _config_file(args)
+    config = load_app_config(config_file) if config_file.is_file() else None
+    config_dir = args.config_dir or config_file.parent
+    scope = args.scope or (config.api.scope if config is not None else "user")
+    layout = PathLayout(scope=scope, config_dir=config_dir)
     gateway_url = (
         args.gateway
-        or os.environ.get("GOST_THREAD_GATEWAY_URL")
+        or (config.api.gateway.url if config is not None else "")
         or ""
     ).strip().rstrip("/")
     if not gateway_url:
         raise ValueError(
-            "--gateway or GOST_THREAD_GATEWAY_URL is required"
+            "--gateway or api.gateway.url in config.toml is required"
         )
     if not gateway_url.startswith(("http://", "https://")):
         raise ValueError("gateway URL must use http:// or https://")
     if "\n" in gateway_url or "\r" in gateway_url:
         raise ValueError("gateway URL must not contain a newline")
     endpoint = args.endpoint.strip().rstrip("/")
-    credentials_file = (
-        args.credentials_file
-        or _runtime_config_dir(args) / "node-auth.env"
-    )
+    node_auth_file = args.node_auth_file or layout.node_auth_file
     try:
         response = httpx.post(
             f"{gateway_url}/api/v1/gateway/enroll",
@@ -1274,39 +1325,57 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
     data = payload["data"]
     node_id = str(data["node_id"])
     node_signing_key = str(data["node_signing_key"])
-    values = {
-        "GOST_THREAD_ROLE": "node",
-        "GOST_THREAD_GATEWAY_URL": gateway_url,
-        "GOST_THREAD_NODE_ID": node_id,
-        "GOST_THREAD_NODE_SIGNING_KEY": node_signing_key,
-    }
-    content = "".join(f"{key}={value}\n" for key, value in values.items())
-    credentials_file.parent.mkdir(parents=True, exist_ok=True)
-    credentials_file.write_text(content, encoding="utf-8")
-    credentials_file.chmod(0o600)
+    enrolled_gateway_url = str(
+        data.get("gateway_url") or gateway_url
+    ).strip().rstrip("/")
+    store = ConfigStore(
+        config_file=node_auth_file,
+        backup_dir=layout.backups_dir,
+    )
+    if store.exists():
+        store.backup()
+    store.write(
+        node_auth_document(
+            gateway_url=enrolled_gateway_url,
+            node_id=node_id,
+            signing_key=node_signing_key,
+        )
+    )
     result = {
         "node_id": node_id,
-        "gateway_url": gateway_url,
-        "credentials_file": str(credentials_file),
+        "gateway_url": enrolled_gateway_url,
+        "node_auth_file": str(node_auth_file),
+        "credentials_file": str(node_auth_file),
     }
     if _wants_json(args):
         _print_json(result)
     else:
         print(f"Node enrolled: {node_id}")
-        print(f"Gateway: {gateway_url}")
-        print(f"Credentials: {credentials_file}")
+        print(f"Gateway: {enrolled_gateway_url}")
+        print(f"Node authentication: {node_auth_file}")
     return 0
 
 
 def _command_config_validate(args: argparse.Namespace) -> int:
-    config = load_app_config(_config_file(args))
+    config_file = _config_file(args)
+    config = load_app_config(config_file)
     catalog = load_miner_catalog(_miners_catalog_file(args))
     validate_app_against_catalog(config, catalog)
     validate_profile_names(dict(config.profiles))
     validate_profile_miners(
         {miner.miner_id for miner in catalog.miners}
     )
-    loaded = [str(_config_file(args)), str(_miners_catalog_file(args))]
+    loaded = [str(config_file), str(_miners_catalog_file(args))]
+    node_auth_path = PathLayout(
+        config_dir=config_file.parent,
+    ).node_auth_file
+    if node_auth_path.is_file():
+        load_node_auth(node_auth_path)
+        loaded.append(str(node_auth_path))
+    elif config.api.role == "node":
+        raise ConfigError(
+            f"node role requires node credentials at {node_auth_path}"
+        )
     runtime_path = _runtime_file(args)
     if runtime_path.is_file():
         load_runtime_state(runtime_path)

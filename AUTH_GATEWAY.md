@@ -30,39 +30,44 @@ Resource Server 验证 Access Token。网关不接收用户密码，也不签发
 
 ## 2. 网关配置
 
-```bash
-export GOST_THREAD_ROLE=gateway
-export GOST_THREAD_GATEWAY_URL=https://10.0.0.20:8766
-export GOST_THREAD_GATEWAY_DB=/var/lib/gost-thread/gateway.sqlite3
-export GOST_THREAD_GATEWAY_SIGNING_KEY='<至少 32 字节随机主密钥>'
-export GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS='10.0.0.21,10.0.0.22,node3.example.com'
+在 `config.toml` 中使用以下配置：
 
-export GOST_THREAD_OIDC_ISSUER=https://id.example.com/realms/main
-export GOST_THREAD_OIDC_AUDIENCE=gost-thread-gateway
-export GOST_THREAD_OIDC_REQUIRED_ROLE=gost-users
-# 或允许任一平台角色通过：
-# export GOST_THREAD_OIDC_REQUIRED_ROLES=admin,operator,viewer
-export GOST_THREAD_OIDC_AUTHORIZED_PARTY=ai-platform-web
-export GOST_THREAD_CORS_ORIGINS=https://app.example.com
+```toml
+[api]
+host = "0.0.0.0"
+port = 8766
+log_level = "info"
+access_log = true
+role = "gateway"
+scope = "system"
+use_sudo = false
+timeout = 60
+signature_max_age = 60
+cors_origins = ["https://app.example.com"]
+
+[api.oidc]
+issuer = "https://id.example.com/realms/main"
+audience = "gost-thread-gateway"
+jwks_url = "https://id.example.com/jwks"
+algorithms = ["RS256"]
+roles_claim = "groups"
+required_roles = ["gost-users"]
+authorized_party = "ai-platform-web"
+
+[api.gateway]
+url = "https://10.0.0.20:8766"
+signing_key = "<至少 32 字节随机主密钥>"
+allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
+allow_node_http = false
 ```
 
-可选配置：
+`jwks_url` 可省略，此时从
+`<issuer>/.well-known/openid-configuration` 获取。`required_roles` 表示任一
+角色匹配即可。
 
-```bash
-# 默认从
-# <issuer>/.well-known/openid-configuration 获取 JWKS 地址
-export GOST_THREAD_OIDC_JWKS_URL=https://id.example.com/jwks
-
-# 默认 RS256；多个算法使用逗号分隔
-export GOST_THREAD_OIDC_ALGORITHMS=RS256,ES256
-
-# 默认从顶层 groups Claim 读取角色
-# 支持点分路径，例如 Keycloak 的 realm_access.roles
-export GOST_THREAD_OIDC_ROLES_CLAIM=groups
-
-# 仅用于受限开发网络；生产节点应使用 HTTPS
-export GOST_THREAD_GATEWAY_ALLOW_NODE_HTTP=1
-```
+网关数据库默认使用 `PathLayout.state_dir / gateway.sqlite3`，由
+`src/gost_thread/base_utils/paths.py` 统一解析，不能在 TOML 中配置任意路径。
+`scope = "system"` 时使用系统级状态目录；单用户开发可使用 `"user"`。
 
 生成主密钥：
 
@@ -70,23 +75,21 @@ export GOST_THREAD_GATEWAY_ALLOW_NODE_HTTP=1
 openssl rand -hex 32
 ```
 
-`GOST_THREAD_GATEWAY_SIGNING_KEY` 用于派生每个节点的独立密钥，必须稳定保存。
-更换主密钥后，所有已配对节点都需要重新注册。
+`api.gateway.signing_key` 用于派生每个节点的独立密钥，必须稳定保存。更换后，
+所有已配对节点都需要重新注册。`config.toml` 包含密钥，权限应保持 `0600`。
 
-`GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS` 是必填的 SSRF 防护配置。支持主机名，
+`api.gateway.allowed_node_hosts` 是必填的 SSRF 防护配置。支持主机名，
 可以使用 `host` 或 `host:port`；未列入的节点地址无法注册。
 
 启动：
 
 ```bash
-gost-thread api serve \
-  --host 0.0.0.0 \
-  --port 8766 \
-  --no-sudo
+uv run gost-thread api serve \
+  --scope system
 ```
 
 网关配置了 OIDC 后，绑定非 loopback 地址不要求
-`GOST_THREAD_API_TOKEN`。如果仍设置静态 Token，它只接受直接 loopback 请求，
+`api.api_token`。如果仍设置静态 Token，它只接受直接 loopback 请求，
 并拒绝带有 `X-Forwarded-For`/`X-Real-IP` 的请求。
 
 ## 3. OIDC Token 要求
@@ -100,42 +103,41 @@ Authorization: Bearer <Access Token>
 网关验证：
 
 - JWT 签名和允许的算法
-- `iss` 等于 `GOST_THREAD_OIDC_ISSUER`
-- `aud` 包含 `GOST_THREAD_OIDC_AUDIENCE`
+- `iss` 等于 `api.oidc.issuer`
+- `aud` 包含 `api.oidc.audience`
 - `exp`、`iat`、`nbf`
 - `sub` 存在
-- 配置了 `GOST_THREAD_OIDC_REQUIRED_ROLE`，或配置了
-  `GOST_THREAD_OIDC_REQUIRED_ROLES` 时，角色 Claim 必须包含至少一个允许角色
-- 配置了 `GOST_THREAD_OIDC_AUTHORIZED_PARTY` 时，`azp` 必须与该客户端 ID 一致
+- 配置了 `api.oidc.required_roles` 时，角色 Claim 必须包含至少一个允许角色
+- 配置了 `api.oidc.authorized_party` 时，`azp` 必须与该客户端 ID 一致
 
 网关接受 OIDC 用户后，用户会看到并操作该网关验证的全部节点。因此应通过
-`GOST_THREAD_OIDC_REQUIRED_ROLE(S)` 限定允许进入网关的用户。
+`api.oidc.required_roles` 限定允许进入网关的用户。
 
 ### Keycloak 接入示例
 
 对于部署在 `192.168.3.224` 的 `ai-platform` Realm，可以使用 Keycloak 原生
 `realm_access.roles` 声明，不需要额外把角色映射到 `groups`：
 
-```bash
-export GOST_THREAD_ROLE=gateway
-export GOST_THREAD_OIDC_ISSUER=https://192.168.3.224:8080/realms/ai-platform
-export GOST_THREAD_OIDC_AUDIENCE=ai-platform-api
-export GOST_THREAD_OIDC_JWKS_URL=https://192.168.3.224:8080/realms/ai-platform/protocol/openid-connect/certs
-export GOST_THREAD_OIDC_ROLES_CLAIM=realm_access.roles
-export GOST_THREAD_OIDC_REQUIRED_ROLES=admin,operator,viewer
-export GOST_THREAD_OIDC_AUTHORIZED_PARTY=ai-platform-web
-export GOST_THREAD_CORS_ORIGINS=https://192.168.3.224:5173
+```toml
+[api]
+role = "gateway"
+cors_origins = ["https://192.168.3.224:5173"]
 
-# 仅在运行环境尚未信任内部 CA 时设置
-export SSL_CERT_FILE=/etc/gost-thread/caddy-local-ca.crt
+[api.oidc]
+issuer = "https://192.168.3.224:8080/realms/ai-platform"
+audience = "ai-platform-api"
+jwks_url = "https://192.168.3.224:8080/realms/ai-platform/protocol/openid-connect/certs"
+roles_claim = "realm_access.roles"
+required_roles = ["admin", "operator", "viewer"]
+authorized_party = "ai-platform-web"
 ```
 
 当前 Realm 的 `ai-platform-web` Client 已把 `ai-platform-api` 写入 Access Token
 的 Audience。可以先用该 Audience 完成接入；正式部署建议再增加仅属于网关的
 Audience，例如 `gost-thread-gateway`，并将
-`GOST_THREAD_OIDC_AUDIENCE` 改为该值。
+`api.oidc.audience` 改为该值。
 
-`GOST_THREAD_OIDC_REQUIRED_ROLES` 表示“任一角色匹配即可”，不会把
+`api.oidc.required_roles` 表示“任一角色匹配即可”，不会把
 `admin`、`operator`、`viewer` 映射成不同的网关权限。当前网关中所有获准的
 OIDC 用户具有相同节点访问权限。
 
@@ -159,16 +161,32 @@ Content-Type: application/json
 
 ## 5. 节点注册
 
-在目标电脑执行：
+先在目标电脑的 `config.toml` 中设置 node 角色和网关地址，配置中不保存节点凭据：
+
+```toml
+[api]
+host = "0.0.0.0"
+port = 8765
+role = "node"
+scope = "system"
+use_sudo = false
+
+[api.gateway]
+url = "https://10.0.0.20:8766"
+```
+
+然后执行注册：
 
 ```bash
-gost-thread gateway enroll \
-  --gateway https://10.0.0.20:8766 \
+uv run gost-thread gateway enroll \
+  --config-dir /etc/gost-thread \
   --code '<一次性配对码>' \
   --name worker-a \
-  --endpoint https://10.0.0.21:8765 \
-  --credentials-file /etc/gost-thread/node-auth.env
+  --endpoint https://10.0.0.21:8765
 ```
+
+命令从 `/etc/gost-thread/config.toml` 的 `[api.gateway].url` 获取网关地址；
+`--gateway` 仅作为临时覆盖。
 
 命令会调用：
 
@@ -176,33 +194,30 @@ gost-thread gateway enroll \
 POST /api/v1/gateway/enroll
 ```
 
-成功后生成权限为 `0600` 的 `node-auth.env`：
+成功后自动原子写入权限为 `0600` 的 `node-auth.toml`：
 
-```bash
-GOST_THREAD_ROLE=node
-GOST_THREAD_GATEWAY_URL=https://10.0.0.20:8766
-GOST_THREAD_NODE_ID=<网关分配>
-GOST_THREAD_NODE_SIGNING_KEY=<一次性返回的节点密钥>
-# node 角色默认使用 gateway；也可显式设置
-GOST_THREAD_MINER_DOWNLOAD_SOURCE=gateway
-# 可选：仅用于本机 loopback 应急维护
-GOST_THREAD_API_TOKEN=<高强度本机应急 Token>
+```toml
+schema_version = 1
+gateway_url = "https://10.0.0.20:8766"
+node_id = "<网关分配>"
+signing_key = "<一次性返回的节点密钥>"
 ```
+
+文件默认路径由 `PathLayout.node_auth_file` 决定，通常是对应
+`config_dir/node-auth.toml`。重复注册会原子替换该文件，并在
+`PathLayout.backups_dir` 中保留旧凭据备份。`api serve` 在 node 角色下会自动
+加载它，不需要读取环境变量。
 
 节点密钥不会再次返回，也不会保存在网关数据库中。网关只保存节点 ID、所有者、
 地址和状态，并使用主密钥重新派生同一节点密钥。
 
-节点启动：
+`node-auth.toml` 和 `config.toml` 的权限都应保持为 `0600`。
+
+启动：
 
 ```bash
-set -a
-. /etc/gost-thread/node-auth.env
-set +a
-
-gost-thread api serve \
-  --host 0.0.0.0 \
-  --port 8765 \
-  --no-sudo
+uv run gost-thread api serve \
+  --scope system
 ```
 
 `GOST_THREAD_MINER_DOWNLOAD_SOURCE` 支持 `gateway`、`github` 和 `auto`。
@@ -289,7 +304,7 @@ Authorization: Bearer <Access Token>
 - 域名端点会使用当前 DNS 的 A/AAAA 记录
 - 字面 IP 端点会直接校验并返回
 - 多个节点指向同一个 IP 时只保留一次
-- 主机白名单仍由 `GOST_THREAD_GATEWAY_ALLOWED_NODE_HOSTS` 控制
+- 主机白名单由 `api.gateway.allowed_node_hosts` 控制
 
 ## 8. 网关与节点双向认证
 

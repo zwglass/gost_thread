@@ -15,14 +15,26 @@ httpx
 
 在 Git 工作树中启动开发 API：
 
+先在 `config.toml` 中配置监听和鉴权参数：
+
+```toml
+[api]
+host = "127.0.0.1"
+port = 8765
+log_level = "info"
+access_log = true
+role = "standalone"
+use_sudo = false
+api_token = "dev-token"
+cors_origins = ["*"]
+```
+
+然后启动：
+
 ```bash
-GOST_THREAD_API_TOKEN=dev-token \
+GOST_THREAD_CONFIG_DIR="$PWD/configs" \
 uv run gost-thread api serve \
-  --host 127.0.0.1 \
-  --port 8765 \
-  --config-dir "$PWD/configs" \
-  --project-dir "$PWD" \
-  --no-sudo
+  --project-dir "$PWD"
 ```
 
 启动后：
@@ -43,20 +55,26 @@ uv run gost-thread api serve --help
 也可以通过模块启动：
 
 ```bash
-uv run uvicorn gost_thread.http_api.app:app \
+uv run uvicorn gost_thread.http_api.asgi:app \
   --host 127.0.0.1 \
   --port 8765
 ```
 
-模块启动方式的配置来自环境变量。
+`--host`、`--port`、`--log-level` 和 `--access-log`/`--no-access-log`
+可用于临时覆盖 TOML。上面的 ASGI 入口不读取 `[api]`，只用于兼容已有环境变量
+部署；正常启动应使用 `gost-thread api serve`。
+
+`api serve` 不从命令行接收配置目录或配置文件路径。配置文件位置由
+`PathLayout.from_environment()` 根据 scope 和环境变量统一解析；开发环境可以
+通过 `GOST_THREAD_CONFIG_DIR` 指向仓库内的 `configs`。
 
 ## 2. 鉴权
 
-默认 `standalone` 模式继续使用静态 Token。设置
-`GOST_THREAD_API_TOKEN` 后，除 `/health` 外的所有 `/api/v1` 接口都要求：
+默认 `standalone` 模式继续使用静态 Token。设置 `api.api_token` 后，除
+`/health` 外的所有 `/api/v1` 接口都要求：
 
 ```http
-Authorization: Bearer <GOST_THREAD_API_TOKEN>
+Authorization: Bearer <api.api_token>
 ```
 
 未设置 token 时允许本机无鉴权访问，适合开发。使用身份验证网关和多个节点时，
@@ -99,17 +117,22 @@ HTTP API 支持 CORS，并允许 `Authorization` 等请求头。响应还会通�
 Access-Control-Allow-Origin: *
 ```
 
-生产环境建议通过 `GOST_THREAD_CORS_ORIGINS` 限制允许的来源。多个来源使用
-逗号分隔，来源末尾的 `/` 会自动移除：
+生产环境建议通过 `api.cors_origins` 限制允许的来源。来源末尾的 `/` 会自动
+移除：
 
-```bash
-export GOST_THREAD_CORS_ORIGINS='https://admin.example.com,https://backup.example.com'
+```toml
+[api]
+cors_origins = [
+  "https://admin.example.com",
+  "https://backup.example.com",
+]
 ```
 
 CORS 不启用 Cookie 凭证；网关使用 OIDC Bearer Token。设置空值可关闭 CORS：
 
-```bash
-export GOST_THREAD_CORS_ORIGINS=''
+```toml
+[api]
+cors_origins = []
 ```
 
 ## 4. 响应格式
@@ -331,9 +354,9 @@ HTTP API 会修改 `/etc`、矿工目录和 systemd 状态。生产部署建议�
 2. 多节点部署使用身份验证网关和 OIDC，不在共享前端放置静态 Token。
 3. 远端访问通过 Nginx/Caddy 提供 TLS，不直接暴露 Uvicorn。
 4. API 只运行一个 worker；操作锁是进程内锁。
-5. 需要写系统目录时，以 root 运行并设置 `GOST_THREAD_USE_SUDO=0`。
+5. 需要写系统目录时，以 root 运行并设置 `api.use_sudo = false`。
 6. 不要把 token、钱包或密码写入访问日志。
-7. 生产环境通过 `GOST_THREAD_CORS_ORIGINS` 设置明确的前端来源白名单。
+7. 生产环境通过 `api.cors_origins` 设置明确的前端来源白名单。
 8. 节点通过 HTTPS 和网关签名通信，只允许网关访问节点 API。
 
 systemd 示例：
@@ -346,12 +369,9 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/gost_thread
-Environment=GOST_THREAD_CONFIG_DIR=/etc/gost-thread
-Environment=GOST_THREAD_PROJECT_DIR=/opt/gost_thread
-Environment=GOST_THREAD_USE_SUDO=0
-EnvironmentFile=/etc/gost-thread/http-api.env
+Environment=GOST_THREAD_SCOPE=system
 ExecStart=/opt/gost_thread/.venv/bin/gost-thread api serve \
-  --host 127.0.0.1 --port 8765 --no-sudo
+  --project-dir /opt/gost_thread
 Restart=on-failure
 RestartSec=3
 
@@ -359,14 +379,8 @@ RestartSec=3
 WantedBy=multi-user.target
 ```
 
-`/etc/gost-thread/http-api.env`：
-
-```bash
-GOST_THREAD_API_TOKEN=replace-with-a-long-random-token
-GOST_THREAD_CORS_ORIGINS=https://admin.example.com
-```
-
-文件权限建议为 `0600`。
+监听地址、端口、Token、OIDC 和 CORS 均来自 `/etc/gost-thread/config.toml`
+的 `[api]` 段。文件包含 Token 和签名密钥，权限必须设置为 `0600`。
 
 ## 9. 当前限制
 

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
+
+import tomli_w
 
 from gost_thread.base_apis.baseapi_status import (
     DEFAULT_SERVICE_NAMES,
@@ -237,8 +241,213 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("CHANGE_ME_PASSWORD", stdout)
         self.assertNotIn("prl1p22", stdout)
 
-    def test_gateway_enroll_writes_private_node_credentials(self) -> None:
-        credentials = self.root / "node-auth.env"
+    def test_api_serve_rejects_explicit_config_paths(self) -> None:
+        for option in ("--config-dir", "--config-file"):
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                    main(
+                        (
+                            "api",
+                            "serve",
+                            option,
+                            str(self.config_dir),
+                        )
+                    )
+
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("unrecognized arguments", stderr.getvalue())
+
+    def test_api_serve_reads_runtime_settings_from_config_file(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "0.0.0.0",
+                "port": 8766,
+                "log_level": "debug",
+                "access_log": False,
+                "role": "gateway",
+                "systemctl": "/usr/bin/systemctl",
+                "cors_origins": ["https://app.example"],
+                "api_token": "",
+            }
+        )
+        document["api"]["oidc"].update(
+            {
+                "issuer": "https://id.example.com/realms/main",
+                "audience": "gost-thread-gateway",
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "signing_key": "x" * 32,
+                "allowed_node_hosts": ["10.0.0.21"],
+            }
+        )
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                    "GOST_THREAD_SCOPE": "user",
+                },
+            ),
+            mock.patch("uvicorn.run") as uvicorn_run,
+            mock.patch("gost_thread.http_api.create_app") as create_app,
+        ):
+            code, _stdout, stderr = run_cli(
+                "api",
+                "serve",
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        settings = create_app.call_args.args[0]
+        self.assertEqual(settings.role.value, "gateway")
+        self.assertEqual(settings.oidc_issuer, "https://id.example.com/realms/main")
+        self.assertEqual(settings.gateway_allowed_node_hosts, ("10.0.0.21",))
+        self.assertEqual(settings.systemctl_command, "/usr/bin/systemctl")
+        uvicorn_run.assert_called_once_with(
+            create_app.return_value,
+            host="0.0.0.0",
+            port=8766,
+            log_level="debug",
+            access_log=False,
+        )
+
+    def test_api_serve_cli_options_override_config_file(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["api_token"] = "test-token"
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                "GOST_THREAD_SCOPE": "user",
+                "GOST_THREAD_ROLE": "gateway",
+                "GOST_THREAD_API_TOKEN": "environment-token",
+            },
+        ):
+            with (
+                mock.patch("uvicorn.run") as uvicorn_run,
+                mock.patch("gost_thread.http_api.create_app") as create_app,
+            ):
+                code, _stdout, stderr = run_cli(
+                    "api",
+                    "serve",
+                    "--project-dir",
+                    str(PROJECT_ROOT),
+                    "--host",
+                    "127.0.0.2",
+                    "--port",
+                    "9876",
+                    "--log-level",
+                    "warning",
+                    "--no-access-log",
+                )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        settings = create_app.call_args.args[0]
+        self.assertEqual(settings.role.value, "standalone")
+        self.assertEqual(settings.api_token, "test-token")
+        uvicorn_run.assert_called_once_with(
+            create_app.return_value,
+            host="127.0.0.2",
+            port=9876,
+            log_level="warning",
+            access_log=False,
+        )
+
+    def test_api_serve_loads_node_authentication_file(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "0.0.0.0",
+                "role": "node",
+            }
+        )
+        document["api"]["gateway"]["url"] = "https://gateway.example.com:8766"
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+        (self.config_dir / "node-auth.toml").write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "gateway_url": "https://gateway.example.com:8766",
+                    "node_id": "node-123",
+                    "signing_key": "derived-node-signing-key",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                    "GOST_THREAD_SCOPE": "user",
+                },
+            ),
+            mock.patch("uvicorn.run") as uvicorn_run,
+            mock.patch("gost_thread.http_api.create_app") as create_app,
+        ):
+            code, _stdout, stderr = run_cli(
+                "api",
+                "serve",
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        settings = create_app.call_args.args[0]
+        self.assertEqual(settings.role.value, "node")
+        self.assertEqual(settings.node_id, "node-123")
+        self.assertEqual(settings.node_signing_key, "derived-node-signing-key")
+        self.assertEqual(
+            settings.gateway_url,
+            "https://gateway.example.com:8766",
+        )
+        uvicorn_run.assert_called_once()
+
+    def test_api_serve_node_role_requires_node_authentication_file(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["role"] = "node"
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                "GOST_THREAD_SCOPE": "user",
+            },
+        ):
+            code, _stdout, stderr = run_cli(
+                "api",
+                "serve",
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("node-auth.toml", stderr)
+
+    def test_gateway_enroll_writes_private_node_authentication(self) -> None:
+        credentials = self.config_dir / "node-auth.toml"
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["gateway"]["url"] = "https://10.0.0.20:8766"
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
         response = mock.Mock()
         response.raise_for_status.return_value = None
         response.json.return_value = {
@@ -253,16 +462,14 @@ class CliTests(unittest.TestCase):
             code, stdout, stderr = run_cli(
                 "gateway",
                 "enroll",
-                "--gateway",
-                "https://10.0.0.20:8766",
                 "--code",
                 "one-time-code",
                 "--name",
                 "worker-a",
                 "--endpoint",
                 "http://10.0.0.21:8765",
-                "--credentials-file",
-                str(credentials),
+                "--config-dir",
+                str(self.config_dir),
                 "--json",
             )
 
@@ -270,18 +477,22 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertNotIn("node-signing-secret", stdout)
         self.assertIn("node-123", stdout)
+        payload = json.loads(stdout)
+        self.assertEqual(
+            payload["data"]["node_auth_file"],
+            str(credentials.resolve()),
+        )
         content = credentials.read_text(encoding="utf-8")
-        self.assertIn("GOST_THREAD_ROLE=node", content)
-        self.assertIn(
-            "GOST_THREAD_GATEWAY_URL=https://10.0.0.20:8766",
-            content,
-        )
-        self.assertIn(
-            "GOST_THREAD_NODE_SIGNING_KEY=node-signing-secret",
-            content,
-        )
+        document = tomllib.loads(content)
+        self.assertEqual(document["gateway_url"], "https://10.0.0.20:8766")
+        self.assertEqual(document["node_id"], "node-123")
+        self.assertEqual(document["signing_key"], "node-signing-secret")
         self.assertEqual(credentials.stat().st_mode & 0o777, 0o600)
         post.assert_called_once()
+        self.assertEqual(
+            post.call_args.args[0],
+            "https://10.0.0.20:8766/api/v1/gateway/enroll",
+        )
 
     def test_service_exec_uses_runtime_toml_without_shell(self) -> None:
         code, _stdout, _stderr = run_cli(

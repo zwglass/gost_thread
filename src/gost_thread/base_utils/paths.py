@@ -19,6 +19,8 @@ from platformdirs import PlatformDirs
 APP_NAME: Final = "gost-thread"
 CONFIG_FILE_NAME: Final = "config.toml"
 MINERS_CATALOG_FILE_NAME: Final = "miners.toml"
+GATEWAY_DB_FILE_NAME: Final = "gateway.sqlite3"
+NODE_AUTH_FILE_NAME: Final = "node-auth.toml"
 RUNTIME_STATE_FILE_NAME: Final = "runtime.toml"
 
 _MINER_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -76,6 +78,8 @@ class FileKind(StrEnum):
 
     CONFIG = "config"
     MINERS_CATALOG = "miners_catalog"
+    GATEWAY_DB = "gateway_db"
+    NODE_AUTH = "node_auth"
     RUNTIME_STATE = "runtime_state"
 
 
@@ -100,6 +104,8 @@ class PathLayout:
         miners_dir: str | os.PathLike[str] | None = None,
         config_file: str | os.PathLike[str] | None = None,
         miners_catalog_file: str | os.PathLike[str] | None = None,
+        gateway_db: str | os.PathLike[str] | None = None,
+        node_auth_file: str | os.PathLike[str] | None = None,
         runtime_state_file: str | os.PathLike[str] | None = None,
     ) -> None:
         self.scope = AppScope.parse(scope)
@@ -157,6 +163,18 @@ class PathLayout:
             else self.safe_join(self.config_dir, MINERS_CATALOG_FILE_NAME),
             "miners_catalog_file",
         )
+        self.gateway_db = self._resolve_file(
+            gateway_db
+            if gateway_db is not None
+            else self.safe_join(self.state_dir, GATEWAY_DB_FILE_NAME),
+            "gateway_db",
+        )
+        self.node_auth_file = self._resolve_file(
+            node_auth_file
+            if node_auth_file is not None
+            else self.safe_join(self.config_dir, NODE_AUTH_FILE_NAME),
+            "node_auth_file",
+        )
         self.runtime_state_file = self._resolve_file(
             runtime_state_file
             if runtime_state_file is not None
@@ -180,6 +198,8 @@ class PathLayout:
         self._files = {
             FileKind.CONFIG: self.config_file,
             FileKind.MINERS_CATALOG: self.miners_catalog_file,
+            FileKind.GATEWAY_DB: self.gateway_db,
+            FileKind.NODE_AUTH: self.node_auth_file,
             FileKind.RUNTIME_STATE: self.runtime_state_file,
         }
 
@@ -227,6 +247,11 @@ class PathLayout:
             miners_dir=miners_dir,
             config_file=_environment_path(values, "GOST_THREAD_CONFIG_FILE"),
             miners_catalog_file=miners_catalog_file,
+            gateway_db=_environment_path(values, "GOST_THREAD_GATEWAY_DB"),
+            node_auth_file=_environment_path(
+                values,
+                "GOST_THREAD_NODE_AUTH_FILE",
+            ),
             runtime_state_file=_environment_path(
                 values,
                 "GOST_THREAD_RUNTIME_STATE_FILE",

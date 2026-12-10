@@ -18,7 +18,7 @@ uv run python -m gost_thread --help
 
 ```text
 --json                 输出 JSON 信封
---config-dir PATH      覆盖 config.toml、miners.toml 所在目录
+--config-dir PATH      覆盖 config.toml、miners.toml 所在目录（api serve 除外）
 --project-dir PATH     覆盖包含 configs/、systemd/ 的项目目录
 --systemctl COMMAND    覆盖 systemctl 命令
 --timeout SECONDS      覆盖本次操作超时
@@ -283,15 +283,30 @@ uv run gost-thread services start all --no-sudo
 
 启动本地 HTTP API：
 
-```bash
-GOST_THREAD_API_TOKEN=dev-token \
-uv run gost-thread api serve \
-  --host 127.0.0.1 \
-  --port 8765 \
-  --config-dir "$PWD/configs" \
-  --project-dir "$PWD" \
-  --no-sudo
+先在 `config.toml` 中配置监听参数和鉴权信息：
+
+```toml
+[api]
+host = "127.0.0.1"
+port = 8765
+log_level = "info"
+access_log = true
+role = "standalone"
+use_sudo = false
+api_token = "dev-token"
 ```
+
+然后启动：
+
+```bash
+GOST_THREAD_CONFIG_DIR="$PWD/configs" \
+uv run gost-thread api serve \
+  --project-dir "$PWD"
+```
+
+`--host`、`--port`、`--log-level` 和访问日志选项仍可用于临时覆盖
+`config.toml`。`api serve` 的配置路径由 `PathLayout` 解析，不接受
+`--config-dir` 或 `--config-file`。
 
 Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 [HTTP_API.md](HTTP_API.md)。

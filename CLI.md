@@ -59,16 +59,16 @@ sudo uv run gost-thread services restart gost-client.service
 
 ## Identity Gateway
 
-The gateway role is selected through environment variables and served by the
-same `api serve` command. Enroll another computer with a one-time code:
+The gateway role and `api serve` launch options are read from the `[api]`
+section of `config.toml`. Command-line options remain explicit overrides.
+Enroll another computer with a one-time code:
 
 ```bash
 uv run gost-thread gateway enroll \
-  --gateway https://10.0.0.20:8766 \
+  --config-dir /etc/gost-thread \
   --code '<one-time-code>' \
   --name worker-a \
-  --endpoint https://10.0.0.21:8765 \
-  --credentials-file /etc/gost-thread/node-auth.env
+  --endpoint https://10.0.0.21:8765
 ```
 
 See [AUTH_GATEWAY.md](AUTH_GATEWAY.md) for gateway, OIDC, and node deployment.

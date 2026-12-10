@@ -38,6 +38,14 @@ class PathLayoutTests(unittest.TestCase):
         self.assertEqual(layout.log_dir, Path(expected.user_log_dir))
         self.assertEqual(layout.runtime_dir, Path(expected.user_runtime_dir))
         self.assertEqual(layout.miners_dir, Path(expected.user_data_dir) / "miners")
+        self.assertEqual(
+            layout.gateway_db,
+            Path(expected.user_state_dir) / "gateway.sqlite3",
+        )
+        self.assertEqual(
+            layout.node_auth_file,
+            Path(expected.user_config_dir) / "node-auth.toml",
+        )
 
     def test_system_scope_uses_site_directories(self) -> None:
         layout = PathLayout(scope=AppScope.SYSTEM)
@@ -77,6 +85,14 @@ class PathLayoutTests(unittest.TestCase):
                 root / "state/runtime.toml",
             )
             self.assertEqual(
+                layout.file(FileKind.GATEWAY_DB),
+                root / "state/gateway.sqlite3",
+            )
+            self.assertEqual(
+                layout.file(FileKind.NODE_AUTH),
+                root / "config/node-auth.toml",
+            )
+            self.assertEqual(
                 layout.directory(DirectoryKind.DOWNLOADS),
                 root / "cache/miners/downloads",
             )
@@ -102,6 +118,8 @@ class PathLayoutTests(unittest.TestCase):
                 "GOST_THREAD_RUNTIME_DIR": str(root / "run"),
                 "PEARL_MINERS_DIR": str(root / "legacy-miners"),
                 "GOST_THREAD_CONFIG_FILE": str(root / "custom/config.toml"),
+                "GOST_THREAD_GATEWAY_DB": str(root / "custom/gateway.sqlite3"),
+                "GOST_THREAD_NODE_AUTH_FILE": str(root / "custom/node-auth.toml"),
             }
 
             layout = PathLayout.from_environment(environ=environ)
@@ -110,6 +128,14 @@ class PathLayoutTests(unittest.TestCase):
             self.assertEqual(layout.config_dir, root / "config")
             self.assertEqual(layout.miners_dir, root / "legacy-miners")
             self.assertEqual(layout.config_file, root / "custom/config.toml")
+            self.assertEqual(
+                layout.gateway_db,
+                root / "custom/gateway.sqlite3",
+            )
+            self.assertEqual(
+                layout.node_auth_file,
+                root / "custom/node-auth.toml",
+            )
 
     def test_new_miner_override_wins_over_legacy_variable(self) -> None:
         with (
@@ -235,6 +261,8 @@ class PathLayoutTests(unittest.TestCase):
         self.assertEqual(len(values), len(DirectoryKind) + len(FileKind))
         self.assertIn("directory.config", values)
         self.assertIn("file.miners_catalog", values)
+        self.assertIn("file.gateway_db", values)
+        self.assertIn("file.node_auth", values)
 
 
 if __name__ == "__main__":

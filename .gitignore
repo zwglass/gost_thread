@@ -15,4 +15,7 @@ dist/
 configs/config.toml
 configs/miners.toml
 configs/runtime.toml
+configs/node-auth.toml
+configs/gateway.sqlite3
+configs/gateway.sqlite3-*
 configs/.backups/

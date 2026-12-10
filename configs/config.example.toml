@@ -7,6 +7,35 @@ role = "client"
 github_api = "https://api.github.com"
 timeout_seconds = 30
 
+[api]
+host = "127.0.0.1"
+port = 8765
+log_level = "info"
+access_log = true
+role = "standalone"
+scope = "user"
+use_sudo = false
+systemctl = ""
+timeout = 60
+signature_max_age = 60
+cors_origins = ["*"]
+api_token = ""
+
+[api.oidc]
+issuer = ""
+audience = ""
+jwks_url = ""
+algorithms = ["RS256"]
+roles_claim = "groups"
+required_roles = []
+authorized_party = ""
+
+[api.gateway]
+url = ""
+signing_key = ""
+allowed_node_hosts = []
+allow_node_http = false
+
 [miners.update]
 channel = "latest"
 verify_sha256 = true

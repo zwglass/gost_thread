@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Final
 
 from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.config import APIConfig, NodeAuthConfig
 
 DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 DEFAULT_HOST: Final = "127.0.0.1"
@@ -226,7 +227,10 @@ class APISettings:
             object.__setattr__(
                 self,
                 "gateway_db",
-                self.config_dir / "gateway.sqlite3",
+                PathLayout(
+                    scope=self.scope or AppScope.USER,
+                    config_dir=self.config_dir,
+                ).gateway_db,
             )
 
     @classmethod
@@ -256,6 +260,11 @@ class APISettings:
             if config_dir is not None
             else _default_config_dir(selected_project, values)
         )
+        path_values = dict(values)
+        path_values["GOST_THREAD_CONFIG_DIR"] = str(selected_config)
+        if scope is not None:
+            path_values["GOST_THREAD_SCOPE"] = AppScope.parse(scope).value
+        path_layout = PathLayout.from_environment(environ=path_values)
 
         selected_systemd = systemd_dir
         if selected_systemd is None:
@@ -285,7 +294,6 @@ class APISettings:
             "GOST_THREAD_ROLE",
             APIRole.STANDALONE,
         )
-        selected_gateway_db = values.get("GOST_THREAD_GATEWAY_DB")
         selected_max_age = float(
             values.get(
                 "GOST_THREAD_SIGNATURE_MAX_AGE",
@@ -335,11 +343,7 @@ class APISettings:
                 "GOST_THREAD_OIDC_AUTHORIZED_PARTY"
             ),
             gateway_url=values.get("GOST_THREAD_GATEWAY_URL"),
-            gateway_db=(
-                _absolute_path(selected_gateway_db)
-                if selected_gateway_db
-                else None
-            ),
+            gateway_db=path_layout.gateway_db,
             gateway_signing_key=values.get(
                 "GOST_THREAD_GATEWAY_SIGNING_KEY"
             ),
@@ -356,6 +360,103 @@ class APISettings:
             node_signing_key=values.get("GOST_THREAD_NODE_SIGNING_KEY"),
             signature_max_age=selected_max_age,
             timeout=timeout,
+        )
+
+    @classmethod
+    def from_config(
+        cls,
+        config: APIConfig,
+        *,
+        node_auth: NodeAuthConfig | None = None,
+        config_dir: str | os.PathLike[str] | None = None,
+        project_dir: str | os.PathLike[str] | None = None,
+        systemd_dir: str | os.PathLike[str] | None = None,
+        miners_dir: str | os.PathLike[str] | None = None,
+        scope: AppScope | str | None = None,
+        systemctl_command: str | None = None,
+        use_sudo: bool | None = None,
+        timeout: float | None = None,
+    ) -> APISettings:
+        """Build runtime settings from the typed TOML ``[api]`` section."""
+
+        selected_project = (
+            _absolute_path(project_dir)
+            if project_dir is not None
+            else _default_project_dir({})
+        )
+        selected_config = (
+            _absolute_path(config_dir)
+            if config_dir is not None
+            else _default_config_dir(selected_project, {})
+        )
+        selected_scope = AppScope.parse(scope or config.scope)
+        role = APIRole(config.role)
+        if (
+            role is APIRole.NODE
+            and node_auth is not None
+            and config.gateway.url.strip()
+            and config.gateway.url.strip().rstrip("/")
+            != node_auth.gateway_url.strip().rstrip("/")
+        ):
+            raise ValueError(
+                "node-auth gateway_url does not match api.gateway.url"
+            )
+        path_layout = PathLayout(
+            scope=selected_scope,
+            config_dir=selected_config,
+        )
+        return cls(
+            config_dir=selected_config,
+            project_dir=selected_project,
+            systemd_dir=(
+                _absolute_path(systemd_dir)
+                if systemd_dir is not None
+                else None
+            ),
+            miners_dir=(
+                _absolute_path(miners_dir)
+                if miners_dir is not None
+                else None
+            ),
+            scope=selected_scope,
+            systemctl_command=(
+                config.systemctl
+                if systemctl_command is None
+                else systemctl_command
+            )
+            or None,
+            use_sudo=config.use_sudo if use_sudo is None else use_sudo,
+            api_token=config.api_token,
+            cors_origins=config.cors_origins,
+            role=role,
+            oidc_issuer=config.oidc.issuer,
+            oidc_audience=config.oidc.audience,
+            oidc_jwks_url=config.oidc.jwks_url,
+            oidc_algorithms=config.oidc.algorithms,
+            oidc_roles_claim=config.oidc.roles_claim,
+            oidc_required_roles=config.oidc.required_roles,
+            oidc_authorized_party=config.oidc.authorized_party,
+            gateway_url=(
+                node_auth.gateway_url
+                if role is APIRole.NODE and node_auth is not None
+                else config.gateway.url
+            ),
+            gateway_db=path_layout.gateway_db,
+            gateway_signing_key=config.gateway.signing_key or None,
+            gateway_allowed_node_hosts=config.gateway.allowed_node_hosts,
+            gateway_allow_node_http=config.gateway.allow_node_http,
+            node_id=(
+                node_auth.node_id
+                if role is APIRole.NODE and node_auth is not None
+                else None
+            ),
+            node_signing_key=(
+                node_auth.signing_key
+                if role is APIRole.NODE and node_auth is not None
+                else None
+            ),
+            signature_max_age=config.signature_max_age,
+            timeout=config.timeout if timeout is None else timeout,
         )
 
     def miner_layout(self, environ: Mapping[str, str] | None = None) -> PathLayout:

@@ -628,8 +628,8 @@ def create_app(
         or len(selected_settings.node_signing_key.encode("utf-8")) < 32
     ):
         raise ValueError(
-            "node role requires GOST_THREAD_NODE_ID and "
-            "a GOST_THREAD_NODE_SIGNING_KEY of at least 32 bytes"
+            "node role requires node_id and a signing_key of at least "
+            "32 bytes from node-auth.toml"
         )
     app = FastAPI(
         title="GOST Thread API",
@@ -1375,6 +1375,3 @@ def create_app(
         app.include_router(gateway_router)
     app.include_router(router)
     return app
-
-
-app = create_app()

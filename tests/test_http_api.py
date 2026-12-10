@@ -349,6 +349,23 @@ class APISettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.cors_origins, ())
 
+    def test_gateway_database_default_comes_from_path_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = APISettings.from_environment(
+                environ={
+                    "GOST_THREAD_CONFIG_DIR": str(root / "config"),
+                    "GOST_THREAD_PROJECT_DIR": str(root / "project"),
+                    "GOST_THREAD_STATE_DIR": str(root / "state"),
+                    "GOST_THREAD_ROLE": "gateway",
+                },
+            )
+
+        self.assertEqual(
+            settings.gateway_db,
+            (root / "state/gateway.sqlite3").resolve(),
+        )
+
     def test_environment_sets_gateway_identity_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
