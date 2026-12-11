@@ -124,7 +124,7 @@ PROFILE_SPECS: Final[dict[str, ProfileSpec]] = {
         miner_args={
             "wildrig": _args(
                 "--algo",
-                "pearl",
+                "pearlhash",
                 "--url",
                 "stratum+tcp://{LOCAL_ADDRESS}",
                 "--user",
