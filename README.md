@@ -436,8 +436,10 @@ uv sync --locked
 .venv/bin/gost-thread services install --role client
 ```
 
-Configuration is installed under `/etc/gost-thread` and systemd units under
-`/etc/systemd/system` when privileged paths are selected.
+Configuration paths come from `PathLayout`. Without `--scope` or
+`--config-dir`, miner installation, miner startup, and service installation all
+use the user configuration directory. Use `--scope system` consistently for a
+system-wide deployment. Systemd units default to `/etc/systemd/system`.
 
 ## Nvidia GPU Power Limit
 

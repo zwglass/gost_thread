@@ -62,7 +62,7 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileValidationResult,
 )
 from gost_thread.base_utils.config_store import CONFIG_FILE_MODE, ConfigStore
-from gost_thread.base_utils.paths import PathLayout, deployment_config_dir
+from gost_thread.base_utils.paths import PathLayout
 from gost_thread.config import (
     ConfigError,
     load_app_config,
@@ -132,13 +132,6 @@ def _runtime_config_dir(args: argparse.Namespace) -> Path:
     if (project / ".git").exists() and (project / "configs").is_dir():
         return project / "configs"
     return DEPLOYMENT_CONFIG_DIR
-
-
-def _deployment_config_dir(args: argparse.Namespace) -> Path:
-    return deployment_config_dir(
-        getattr(args, "config_dir", None),
-        environ=os.environ,
-    )
 
 
 def _config_file(args: argparse.Namespace) -> Path:
@@ -369,7 +362,10 @@ def _add_common_options(
         parser.add_argument(
             "--config-dir",
             type=_absolute_path,
-            help="override the directory containing config.toml and miners.toml",
+            help=(
+                "override the directory containing config.toml, "
+                "miners.toml, and runtime.toml"
+            ),
         )
     parser.add_argument(
         "--project-dir",
@@ -625,6 +621,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--role",
         choices=tuple(role.value for role in GostRole),
         default=GostRole.BOTH.value,
+    )
+    services_install.add_argument(
+        "--scope",
+        choices=("user", "system"),
+        help="select platformdirs user or system paths",
     )
     services_install.add_argument(
         "--systemd-dir",
@@ -1166,13 +1167,14 @@ def _run_miner_install(
     install_service: bool = False,
 ) -> int:
     selected = _selected_miners(args)
+    layout = _miners_layout(args)
     progress_printer: _MinerProgressPrinter | None = None
     progress_callback = None
     if not _wants_json(args) and not getattr(args, "no_progress", False):
         progress_printer = _MinerProgressPrinter()
         progress_callback = progress_printer
     installer = BaseApiInstallMiners(
-        layout=_miners_layout(args),
+        layout=layout,
         timeout=_timeout(args, 30.0),
         progress_callback=progress_callback,
     )
@@ -1187,7 +1189,6 @@ def _run_miner_install(
         if progress_printer is not None:
             print("Installing and enabling systemd service...", file=sys.stderr)
         service_data = installer.install_service(
-            config_dir=_deployment_config_dir(args),
             systemd_dir=args.systemd_dir or Path("/etc/systemd/system"),
             systemctl_command=args.systemctl,
             use_sudo=False if args.no_sudo else True,
@@ -1333,10 +1334,11 @@ def _command_miners_stop(args: argparse.Namespace) -> int:
 
 
 def _command_services_install(args: argparse.Namespace) -> int:
+    layout = _path_layout(args)
     result = install_gost(
         role=args.role,
         no_systemd=args.no_systemd,
-        config_dir=_deployment_config_dir(args),
+        config_dir=layout.config_dir,
         project_dir=_project_dir(args),
         systemd_dir=args.systemd_dir,
         systemctl_command=args.systemctl,

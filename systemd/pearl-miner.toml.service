@@ -7,8 +7,10 @@ Requires=gost-client.service
 [Service]
 Type=simple
 Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@
-ExecStartPre=@PYTHON@ -m gost_thread services wait-miner-pool --config-dir @CONFIG_DIR@
-ExecStart=@PYTHON@ -m gost_thread services exec pearl-miner --config-dir @CONFIG_DIR@
+Environment=GOST_THREAD_SCOPE=@SCOPE@
+Environment=GOST_THREAD_MINERS_DIR=@MINERS_DIR@
+ExecStartPre=@PYTHON@ -m gost_thread services wait-miner-pool --config-dir @CONFIG_DIR@ --scope @SCOPE@
+ExecStart=@PYTHON@ -m gost_thread services exec pearl-miner --config-dir @CONFIG_DIR@ --scope @SCOPE@
 Restart=always
 RestartSec=5
 LimitNOFILE=1048576

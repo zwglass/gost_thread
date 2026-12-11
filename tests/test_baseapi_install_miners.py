@@ -485,15 +485,17 @@ class BaseApiInstallMinersTests(unittest.TestCase):
         template = self.root / "pearl-miner.toml.service"
         template.write_text(
             "[Service]\n"
+            "Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@\n"
+            "Environment=GOST_THREAD_SCOPE=@SCOPE@\n"
+            "Environment=GOST_THREAD_MINERS_DIR=@MINERS_DIR@\n"
             "ExecStart=@PYTHON@ -m gost_thread services exec pearl-miner "
-            "--config-dir @CONFIG_DIR@\n",
+            "--config-dir @CONFIG_DIR@ --scope @SCOPE@\n",
             encoding="utf-8",
         )
         systemd_dir = self.root / "systemd"
         installer = BaseApiInstallMiners(layout=self.layout)
 
         result = installer.install_service(
-            config_dir=self.layout.config_dir,
             systemd_dir=systemd_dir,
             template_file=template,
             systemctl_command=(sys.executable, "-c", "raise SystemExit(0)"),
@@ -504,6 +506,14 @@ class BaseApiInstallMinersTests(unittest.TestCase):
         content = result.unit_file.read_text(encoding="utf-8")
         self.assertIn(sys.executable, content)
         self.assertIn(str(self.layout.config_dir), content)
+        self.assertIn(
+            f"GOST_THREAD_SCOPE={self.layout.scope.value}",
+            content,
+        )
+        self.assertIn(
+            f"GOST_THREAD_MINERS_DIR={self.layout.miners_dir}",
+            content,
+        )
 
 
 if __name__ == "__main__":

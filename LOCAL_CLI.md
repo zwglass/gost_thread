@@ -57,8 +57,9 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 `active_pool` 和 `active_miner` 取自 `miners start --pool ... --miner ...`
 参数；生成的 `[client]` endpoint 来自 `config.toml` 的 `[gost.client]`，
 `[miner]` pool 和 argv 来自选中的 `[profiles.<pool>]` 及
-`[profile_defaults]`。部署时显式传入 `--config-dir /etc/gost-thread`，
-runtime 文件即生成在 `/etc/gost-thread/runtime.toml`。
+`[profile_defaults]`。运行时文件、GOST 配置和 systemd unit 中的
+`--config-dir` 都来自同一个 `PathLayout`。不传 `--config-dir` 时默认使用
+用户配置目录；需要系统范围路径时统一传入 `--scope system`。
 
 ## 前台运行
 
@@ -377,17 +378,16 @@ Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 
 ## 7. 开发与部署路径
 
-`miners start` 通过 `PathLayout` 自动选择部署配置目录，默认是
-`/etc/gost-thread`。静态配置、`runtime.toml` 和 systemd 服务因此使用同一个
-目录，不需要手工输入 `--config-dir`。环境变量或命令行选项只用于兼容自定义
-路径：
+`miners install --install-service`、`miners start` 和 `services install`
+都通过 `PathLayout` 解析配置目录。默认使用用户配置目录；统一传入
+`--scope system` 时使用系统配置目录。静态配置、`runtime.toml` 和生成的
+systemd service 因此不需要手工输入 `--config-dir` 也能保持一致。环境变量
+或命令行选项只用于自定义路径：
 
 ```bash
-sudo .venv/bin/gost-thread profiles list \
-  --config-dir /etc/gost-thread
+uv run gost-thread profiles list
 
-sudo .venv/bin/gost-thread profiles use luckypool \
-  --config-dir /etc/gost-thread \
+GOST_THREAD_SCOPE=system sudo -E .venv/bin/gost-thread profiles use luckypool \
   --miner srbminer
 ```
 
@@ -399,8 +399,9 @@ export GOST_THREAD_PROJECT_DIR=/opt/gost_thread
 export GOST_THREAD_SYSTEMCTL=/usr/bin/systemctl
 ```
 
-`services install` 默认写入 `/etc/gost-thread` 和
-`/etc/systemd/system`，因此通常需要 root。
+`services install` 的配置目录来自 `PathLayout`；不传 `--scope` 时默认为
+用户配置目录。systemd unit 仍默认写入 `/etc/systemd/system`，因此通常是
+需要 root 的操作。
 
 ## 8. 当前兼容范围
 

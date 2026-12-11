@@ -842,7 +842,7 @@ class BaseApiInstallMiners:
     def install_service(
         self,
         *,
-        config_dir: str | os.PathLike[str],
+        config_dir: str | os.PathLike[str] | None = None,
         systemd_dir: str | os.PathLike[str],
         template_file: str | os.PathLike[str] | None = None,
         python_executable: str | os.PathLike[str] | None = None,
@@ -866,10 +866,22 @@ class BaseApiInstallMiners:
             raise MinerInstallError(
                 f"Unable to read miner service template {selected_template}: {exc}"
             ) from exc
+        selected_config_dir = Path(
+            config_dir if config_dir is not None else self.layout.config_dir
+        ).resolve(strict=False)
         rendered = content.replace(
             "@PYTHON@",
             str(python_executable or sys.executable),
-        ).replace("@CONFIG_DIR@", str(Path(config_dir).resolve(strict=False)))
+        ).replace(
+            "@CONFIG_DIR@",
+            str(selected_config_dir),
+        ).replace(
+            "@SCOPE@",
+            self.layout.scope.value,
+        ).replace(
+            "@MINERS_DIR@",
+            str(self.layout.miners_dir),
+        )
 
         unit_file = Path(systemd_dir) / "pearl-miner.service"
         unit_file.parent.mkdir(parents=True, exist_ok=True)

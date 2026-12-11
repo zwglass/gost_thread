@@ -16,6 +16,11 @@ from unittest import mock
 
 import tomli_w
 
+from gost_thread.base_apis.baseapi_install_gost import (
+    GostInstallResult,
+    GostInstallStatus,
+    GostRole,
+)
 from gost_thread.base_apis.baseapi_install_miners import (
     MinerInstallPhase,
     MinerInstallProgress,
@@ -247,13 +252,12 @@ class CliTests(unittest.TestCase):
             installer_class.call_args.kwargs["progress_callback"]
         )
 
-    def test_miners_install_service_uses_deployment_config_dir(self) -> None:
+    def test_miners_install_service_uses_path_layout_config_dir(self) -> None:
         result = MinerInstallResult(
             miner_id="alpha-miner",
             status=MinerInstallStatus.UNCHANGED,
             path=self.root / "miners/alpha-miner/alpha-miner",
         )
-        deployment_config_dir = self.root / "deployment-config"
         systemd_dir = self.root / "systemd"
         installer = mock.Mock()
         installer.miner_ids = ("alpha-miner",)
@@ -263,13 +267,13 @@ class CliTests(unittest.TestCase):
         }
 
         with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_CONFIG_DIR": str(self.config_dir)},
+            ),
             mock.patch(
                 "gost_thread.cli.BaseApiInstallMiners",
                 return_value=installer,
-            ),
-            mock.patch(
-                "gost_thread.cli._deployment_config_dir",
-                return_value=deployment_config_dir,
             ),
         ):
             code, _stdout, _stderr = run_cli(
@@ -285,10 +289,49 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         installer.install_service.assert_called_once_with(
-            config_dir=deployment_config_dir,
             systemd_dir=systemd_dir.resolve(),
             systemctl_command=None,
             use_sudo=True,
+            timeout=30.0,
+        )
+
+    def test_services_install_uses_path_layout_without_config_dir(self) -> None:
+        expected = GostInstallResult(
+            status=GostInstallStatus.CONFIG_ONLY,
+            role=GostRole.CLIENT,
+            gost_bin=self.root / "bin/gost",
+            config_dir=self.config_dir.resolve(),
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_CONFIG_DIR": str(self.config_dir)},
+            ),
+            mock.patch(
+                "gost_thread.cli.install_gost",
+                return_value=expected,
+            ) as install,
+        ):
+            code, _stdout, stderr = run_cli(
+                "services",
+                "install",
+                "--role",
+                "client",
+                "--no-systemd",
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        install.assert_called_once_with(
+            role="client",
+            no_systemd=True,
+            config_dir=self.config_dir.resolve(),
+            project_dir=PROJECT_ROOT,
+            systemd_dir=None,
+            systemctl_command=None,
             timeout=30.0,
         )
 
