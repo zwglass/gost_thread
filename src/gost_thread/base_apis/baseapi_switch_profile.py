@@ -24,6 +24,7 @@ from gost_thread.base_utils.client_endpoints import (
     build_client_endpoints,
 )
 from gost_thread.base_utils.config_store import ConfigStore
+from gost_thread.base_utils.nvidia_gpu_status import default_command_runner
 from gost_thread.base_utils.paths import PathLayout
 from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
 from gost_thread.base_apis.baseapi_profiles import (
@@ -671,7 +672,7 @@ class BaseApiSwitchProfile:
                 "/usr/local/lib/gost-thread/krig-gost-redirect",
             )
         )
-        self._command_runner = command_runner or subprocess.run
+        self._command_runner = command_runner or default_command_runner
         self.require_root = require_root
 
     def list_profiles(self) -> tuple[ProfileSummary, ...]:

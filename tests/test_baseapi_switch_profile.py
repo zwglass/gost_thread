@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from gost_thread.base_apis.baseapi_switch_profile import (
     BaseApiSwitchProfile,
@@ -385,6 +386,46 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
                 "405",
             ),
         )
+
+    def test_default_command_runner_captures_gpu_output(self) -> None:
+        calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+        def runner(
+            arguments: Any,
+            **kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                "NVIDIA GeForce RTX 3090\n",
+                "",
+            )
+
+        with mock.patch(
+            "gost_thread.base_utils.nvidia_gpu_status.subprocess.run",
+            side_effect=runner,
+        ):
+            result = self.api().switch(
+                "pearlhash",
+                miner="wildrig",
+            )
+
+        self.assertEqual(
+            result.miner_args[-6:],
+            (
+                "--gpu-core-clock",
+                "1700",
+                "--gpu-core-offset",
+                "180",
+                "--gpu-memory-clock",
+                "405",
+            ),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][1]["capture_output"])
+        self.assertTrue(calls[0][1]["text"])
 
 
 if __name__ == "__main__":

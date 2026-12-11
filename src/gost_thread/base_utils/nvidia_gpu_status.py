@@ -100,7 +100,7 @@ class TypeGPUStatusResponse(BaseModel):
     )
 
 
-def _default_command_runner(
+def default_command_runner(
     arguments: Sequence[str],
     *,
     timeout: float,
@@ -170,7 +170,7 @@ def run_diagnostic_command(
     """执行诊断命令，并把常见执行失败转换成结构化结果。"""
 
     argv = tuple(arguments)
-    runner = command_runner or _default_command_runner
+    runner = command_runner or default_command_runner
     try:
         completed = runner(argv, timeout=timeout, env=None)
     except FileNotFoundError:
