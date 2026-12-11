@@ -1180,7 +1180,7 @@ class BaseApiSwitchProfile:
                 ("--password", password),
             ),
             "wildrig": (
-                ("--algo", "pearl"),
+                ("--algo", "pearlhash"),
                 ("--url", stratum_pool),
                 ("--user", wallet),
                 ("--pass", password),
