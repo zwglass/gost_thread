@@ -62,7 +62,7 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileValidationResult,
 )
 from gost_thread.base_utils.config_store import ConfigStore
-from gost_thread.base_utils.paths import PathLayout
+from gost_thread.base_utils.paths import PathLayout, deployment_config_dir
 from gost_thread.config import (
     ConfigError,
     load_app_config,
@@ -74,7 +74,6 @@ from gost_thread.config import (
     validate_app_against_catalog,
 )
 
-DEPLOYMENT_CONFIG_DIR = Path("/etc/gost-thread")
 GOST_SERVICES = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
 
 
@@ -136,13 +135,10 @@ def _runtime_config_dir(args: argparse.Namespace) -> Path:
 
 
 def _deployment_config_dir(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "config_dir", None)
-    if configured is not None:
-        return configured
-    environment = os.environ.get("GOST_THREAD_CONFIG_DIR")
-    if environment:
-        return _absolute_path(environment)
-    return DEPLOYMENT_CONFIG_DIR
+    return deployment_config_dir(
+        getattr(args, "config_dir", None),
+        environ=os.environ,
+    )
 
 
 def _config_file(args: argparse.Namespace) -> Path:
@@ -1207,10 +1203,10 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 
 def _command_miners_start(args: argparse.Namespace) -> int:
-    config_dir = _runtime_config_dir(args)
-    config = load_app_config(_config_file(args))
+    config_dir = _deployment_config_dir(args)
+    config = load_app_config(config_dir / "config.toml")
     selected_scope = args.scope or config.api.scope
-    layout = _path_layout(args, scope=selected_scope)
+    layout = PathLayout(scope=selected_scope, config_dir=config_dir)
     use_sudo = (
         False
         if args.no_sudo
@@ -1255,8 +1251,8 @@ def _command_miners_start(args: argparse.Namespace) -> int:
         node_enroller=node_enroller,
         systemctl_command=args.systemctl,
         use_sudo=use_sudo,
-        runtime_file=_runtime_file(args, scope=selected_scope),
-        config_dir=config_dir,
+        runtime_file=layout.runtime_state_file,
+        config_dir=layout.config_dir,
         timeout=_timeout(args, 5.0),
     ).start_miner(
         pool=args.pool,

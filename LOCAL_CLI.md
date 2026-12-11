@@ -371,10 +371,10 @@ Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 
 ## 7. 开发与部署路径
 
-在 Git 工作树中，`profiles`、`miners start` 默认从项目 `configs/` 读取
-`config.toml` 和 `miners.toml`；生成的 `runtime.toml` 也写入
-`PathLayout.runtime_state_file`（默认与配置目录相同）。部署时应始终显式
-指定同一配置目录，使静态配置和 runtime 状态保持一致：
+`miners start` 通过 `PathLayout` 自动选择部署配置目录，默认是
+`/etc/gost-thread`。静态配置、`runtime.toml` 和 systemd 服务因此使用同一个
+目录，不需要手工输入 `--config-dir`。环境变量或命令行选项只用于兼容自定义
+路径：
 
 ```bash
 sudo .venv/bin/gost-thread profiles list \

@@ -22,6 +22,7 @@ MINERS_CATALOG_FILE_NAME: Final = "miners.toml"
 GATEWAY_DB_FILE_NAME: Final = "gateway.sqlite3"
 NODE_AUTH_FILE_NAME: Final = "node-auth.toml"
 RUNTIME_STATE_FILE_NAME: Final = "runtime.toml"
+DEPLOYMENT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 
 _MINER_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -404,6 +405,22 @@ class PathLayout:
             }
         )
         return result
+
+
+def deployment_config_dir(
+    config_dir: str | os.PathLike[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the deployment config directory without requiring CLI input."""
+
+    values = os.environ if environ is None else environ
+    if config_dir is not None:
+        return _absolute_path(config_dir, "config_dir")
+    configured = _environment_path(values, "GOST_THREAD_CONFIG_DIR")
+    if configured is not None:
+        return _absolute_path(configured, "GOST_THREAD_CONFIG_DIR")
+    return DEPLOYMENT_CONFIG_DIR.resolve(strict=False)
 
 
 def _environment_path(

@@ -18,6 +18,7 @@ from gost_thread.base_utils.paths import (
     PathLayout,
     PathLayoutError,
     PathOutsideRootError,
+    deployment_config_dir,
 )
 
 
@@ -267,6 +268,27 @@ class PathLayoutTests(unittest.TestCase):
 
             self.assertEqual(layout.scope, AppScope.USER)
             self.assertEqual(layout.config_dir, Path(tmp).resolve())
+
+    def test_deployment_config_dir_has_automatic_defaults_and_overrides(
+        self,
+    ) -> None:
+        self.assertEqual(
+            deployment_config_dir(environ={}),
+            Path("/etc/gost-thread").resolve(strict=False),
+        )
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as second,
+        ):
+            environment = {"GOST_THREAD_CONFIG_DIR": first}
+            self.assertEqual(
+                deployment_config_dir(environ=environment),
+                Path(first).resolve(),
+            )
+            self.assertEqual(
+                deployment_config_dir(second, environ=environment),
+                Path(second).resolve(),
+            )
 
     def test_as_dict_contains_all_named_paths(self) -> None:
         values = PathLayout().as_dict()
