@@ -794,7 +794,6 @@ UV_CACHE_DIR=/tmp/gost-thread-uv-cache uv run pytest -q \
 | `GOST_THREAD_RESTART_SERVICES` | profile switch | 缺省按 `1` 处理 |
 | `GOST_THREAD_MANAGE_KRIG_REDIRECT` | profile switch | 系统配置目录默认开启 |
 | `GOST_THREAD_KRIG_REDIRECT_SCRIPT` | profile switch | 项目脚本路径 |
-| `GOST_THREAD_SCOPE` | `PathLayout.from_environment` | `user` |
 | `GOST_THREAD_DATA_DIR` | `PathLayout` | platformdirs 用户数据目录 |
 | `GOST_THREAD_MINERS_DIR` | `PathLayout` | 优先于 `PEARL_MINERS_DIR` |
 | `GOST_THREAD_NVIDIA_SMI` | diagnostics | `nvidia-smi` 命令覆盖 |

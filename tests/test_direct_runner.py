@@ -86,6 +86,9 @@ with tempfile.TemporaryDirectory() as temporary:
     environment = dict(
         os.environ,
         PATH=f"{root}:{os.environ['PATH']}",
+        GOST_THREAD_CONFIG_DIR=str(config_dir),
+        GOST_THREAD_MINERS_DIR=str(miners_dir),
+        GOST_THREAD_PROJECT_DIR=str(ROOT),
     )
     command = [
         str(ROOT / ".venv/bin/python"),
@@ -93,10 +96,6 @@ with tempfile.TemporaryDirectory() as temporary:
         "gost_thread",
         "run",
         "direct",
-        "--config-dir",
-        str(config_dir),
-        "--miners-dir",
-        str(miners_dir),
         "--miner",
         "srbminer",
         "--miner-arg",

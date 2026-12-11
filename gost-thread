@@ -4,12 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
-if [[ -n "${GOST_THREAD_CONFIG_DIR:-}" ]]; then
-  export GOST_THREAD_CONFIG_DIR
-else
-  export GOST_THREAD_CONFIG_DIR="${ROOT_DIR}/configs"
-fi
-
 if [[ -x "${ROOT_DIR}/.venv/bin/python" ]]; then
   exec "${ROOT_DIR}/.venv/bin/python" -m gost_thread "$@"
 fi

@@ -66,23 +66,29 @@ class BaseApiRunDirect:
     def __init__(
         self,
         *,
-        config_dir: str | os.PathLike[str],
-        config_file: str | os.PathLike[str],
-        miners_catalog_file: str | os.PathLike[str],
-        runtime_file: str | os.PathLike[str],
-        layout: PathLayout,
+        config_dir: str | os.PathLike[str] | None = None,
+        config_file: str | os.PathLike[str] | None = None,
+        miners_catalog_file: str | os.PathLike[str] | None = None,
+        runtime_file: str | os.PathLike[str] | None = None,
+        layout: PathLayout | None = None,
         project_dir: str | os.PathLike[str] | None = None,
         environ: Mapping[str, str] | None = None,
         process_factory: ProcessFactory | None = None,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
-        self.config_dir = Path(config_dir)
-        self.config_file = Path(config_file)
-        self.miners_catalog_file = Path(miners_catalog_file)
-        self.runtime_file = Path(runtime_file)
-        self.layout = layout
-        self.project_dir = Path(project_dir) if project_dir is not None else None
         self.environment = dict(os.environ if environ is None else environ)
+        self.layout = layout or PathLayout.current(environ=self.environment)
+        self.config_dir = Path(config_dir or self.layout.config_dir)
+        self.config_file = Path(config_file or self.layout.config_file)
+        self.miners_catalog_file = Path(
+            miners_catalog_file or self.layout.miners_catalog_file
+        )
+        self.runtime_file = Path(
+            runtime_file or self.layout.runtime_state_file
+        )
+        self.project_dir = Path(
+            project_dir or self.layout.project_dir
+        )
         self._process_factory = process_factory or subprocess.Popen
         self._sleep = sleep or time.sleep
 
@@ -116,6 +122,7 @@ class BaseApiRunDirect:
                     manage_krig_redirect=False,
                     environ=self.environment,
                     require_root=False,
+                    layout=self.layout,
                 ).switch(
                     pool or config.default_pool,
                     miner=miner,
@@ -155,6 +162,7 @@ class BaseApiRunDirect:
             project_dir=self.project_dir,
             environ=self.environment,
             require_root=False,
+            layout=self.layout,
         ).get_gost_bin_path()
         installer = BaseApiInstallMiners(layout=self.layout)
         miner_bin = installer.get_miner_path(runtime.active_miner)

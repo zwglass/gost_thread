@@ -86,7 +86,6 @@ class APIConfig:
     log_level: str = "info"
     access_log: bool = True
     role: str = "standalone"
-    scope: str = "user"
     use_sudo: bool | None = None
     systemctl: str = ""
     timeout: float = 60.0
@@ -343,6 +342,7 @@ def _parse_api_config(
             "miners_dir",
             "paths",
             "project_dir",
+            "scope",
             "state_dir",
             "systemd_dir",
         },
@@ -369,9 +369,6 @@ def _parse_api_config(
         raise ConfigValidationError(
             f"{prefix}.role must be standalone, gateway, or node"
         )
-    scope = _optional_str(api.get("scope"), f"{prefix}.scope").strip() or "user"
-    if scope not in {"user", "system"}:
-        raise ConfigValidationError(f"{prefix}.scope must be user or system")
     log_level = (
         _optional_str(api.get("log_level"), f"{prefix}.log_level").strip()
         or "info"
@@ -415,7 +412,6 @@ def _parse_api_config(
             )
         ),
         role=role,
-        scope=scope,
         use_sudo=_optional_bool(
             api.get("use_sudo"),
             f"{prefix}.use_sudo",

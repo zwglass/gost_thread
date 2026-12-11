@@ -36,7 +36,6 @@ class NodeRuntimeTests(unittest.TestCase):
                 "role": "node",
                 "host": "0.0.0.0",
                 "port": 8765,
-                "scope": "user",
             }
         )
         document["api"]["gateway"].update(

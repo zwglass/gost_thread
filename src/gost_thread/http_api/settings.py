@@ -13,7 +13,6 @@ from typing import Final
 from gost_thread.base_utils.paths import AppScope, PathLayout
 from gost_thread.config import APIConfig, NodeAuthConfig
 
-DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
 DEFAULT_HOST: Final = "127.0.0.1"
 DEFAULT_PORT: Final = 8765
 DEFAULT_API_TIMEOUT_SECONDS: Final = 60.0
@@ -35,37 +34,6 @@ def _absolute_path(value: str | os.PathLike[str]) -> Path:
     if not path.is_absolute():
         path = Path.cwd() / path
     return path.resolve(strict=False)
-
-
-def _default_project_dir(environment: Mapping[str, str]) -> Path:
-    configured = environment.get("GOST_THREAD_PROJECT_DIR")
-    if configured:
-        return _absolute_path(configured)
-
-    candidates = [
-        Path.cwd(),
-        Path(__file__).resolve().parents[3],
-        *Path.cwd().resolve().parents,
-    ]
-    for candidate in candidates:
-        if (
-            (candidate / "configs").is_dir()
-            and (candidate / "systemd").is_dir()
-        ):
-            return candidate
-    return Path(__file__).resolve().parents[3]
-
-
-def _default_config_dir(
-    project_dir: Path,
-    environment: Mapping[str, str],
-) -> Path:
-    configured = environment.get("GOST_THREAD_CONFIG_DIR")
-    if configured:
-        return _absolute_path(configured)
-    if (project_dir / ".git").exists() and (project_dir / "configs").is_dir():
-        return project_dir / "configs"
-    return DEFAULT_CONFIG_DIR
 
 
 def _normalize_cors_origins(
@@ -297,35 +265,18 @@ class APISettings:
         cors_origins: str | Sequence[str] | None = None,
         role: APIRole | str | None = None,
         timeout: float = DEFAULT_API_TIMEOUT_SECONDS,
+        layout: PathLayout | None = None,
     ) -> APISettings:
         values = dict(os.environ if environ is None else environ)
-        selected_project = (
-            _absolute_path(project_dir)
-            if project_dir is not None
-            else _default_project_dir(values)
+        path_layout = layout or PathLayout.current(
+            scope=scope,
+            environ=values,
         )
-        selected_config = (
-            _absolute_path(config_dir)
-            if config_dir is not None
-            else _default_config_dir(selected_project, values)
-        )
-        path_values = dict(values)
-        path_values["GOST_THREAD_CONFIG_DIR"] = str(selected_config)
-        if scope is not None:
-            path_values["GOST_THREAD_SCOPE"] = AppScope.parse(scope).value
-        path_layout = PathLayout.from_environment(environ=path_values)
-
-        selected_systemd = systemd_dir
-        if selected_systemd is None:
-            selected_systemd = values.get("GOST_THREAD_SYSTEMD_DIR")
-        selected_miners = miners_dir
-        if selected_miners is None:
-            selected_miners = values.get("GOST_THREAD_MINERS_DIR")
-            if selected_miners is None:
-                selected_miners = values.get("PEARL_MINERS_DIR")
-        selected_scope = scope
-        if selected_scope is None:
-            selected_scope = values.get("GOST_THREAD_SCOPE")
+        selected_project = Path(project_dir or path_layout.project_dir)
+        selected_config = Path(config_dir or path_layout.config_dir)
+        selected_systemd = Path(systemd_dir or path_layout.systemd_dir)
+        selected_miners = Path(miners_dir or path_layout.miners_dir)
+        selected_scope = path_layout.scope
         selected_systemctl = systemctl_command
         if selected_systemctl is None:
             selected_systemctl = values.get("GOST_THREAD_SYSTEMCTL")
@@ -353,17 +304,9 @@ class APISettings:
         return cls(
             config_dir=selected_config,
             project_dir=selected_project,
-            systemd_dir=(
-                _absolute_path(selected_systemd)
-                if selected_systemd is not None
-                else None
-            ),
-            miners_dir=(
-                _absolute_path(selected_miners)
-                if selected_miners is not None
-                else None
-            ),
-            scope=AppScope.parse(selected_scope) if selected_scope else None,
+            systemd_dir=selected_systemd,
+            miners_dir=selected_miners,
+            scope=selected_scope,
             systemctl_command=selected_systemctl,
             use_sudo=selected_use_sudo,
             api_token=token,
@@ -440,20 +383,14 @@ class APISettings:
         systemctl_command: str | None = None,
         use_sudo: bool | None = None,
         timeout: float | None = None,
+        layout: PathLayout | None = None,
     ) -> APISettings:
         """Build runtime settings from the typed TOML ``[api]`` section."""
 
-        selected_project = (
-            _absolute_path(project_dir)
-            if project_dir is not None
-            else _default_project_dir({})
-        )
-        selected_config = (
-            _absolute_path(config_dir)
-            if config_dir is not None
-            else _default_config_dir(selected_project, {})
-        )
-        selected_scope = AppScope.parse(scope or config.scope)
+        selected_layout = layout or PathLayout.current(scope=scope)
+        selected_project = Path(project_dir or selected_layout.project_dir)
+        selected_config = Path(config_dir or selected_layout.config_dir)
+        selected_scope = selected_layout.scope
         role = APIRole(config.role)
         if (
             role is APIRole.NODE
@@ -465,23 +402,12 @@ class APISettings:
             raise ValueError(
                 "node-auth gateway_url does not match api.gateway.url"
             )
-        path_layout = PathLayout(
-            scope=selected_scope,
-            config_dir=selected_config,
-        )
+        path_layout = selected_layout
         return cls(
             config_dir=selected_config,
             project_dir=selected_project,
-            systemd_dir=(
-                _absolute_path(systemd_dir)
-                if systemd_dir is not None
-                else None
-            ),
-            miners_dir=(
-                _absolute_path(miners_dir)
-                if miners_dir is not None
-                else None
-            ),
+            systemd_dir=Path(systemd_dir or selected_layout.systemd_dir),
+            miners_dir=Path(miners_dir or selected_layout.miners_dir),
             scope=selected_scope,
             systemctl_command=(
                 config.systemctl

@@ -266,13 +266,14 @@ PlatformDirs("gost-thread", appauthor=False, opinion=True)
 
 ### 5.3 路径优先级
 
-路径解析按以下优先级执行：
+公开 CLI 不提供任何路径参数。路径统一由 `PathLayout.current()` 解析：
 
-1. CLI 显式参数，例如 `--config`、`--scope`、`--miners-dir`。
-2. 测试或部署专用的环境变量。
-3. `PathLayout` 根据 scope 调用的 `platformdirs` 默认值。
+1. root 进程使用 system 路径。
+2. 普通用户进程使用 `platformdirs` 的 user 路径。
+3. 测试和内部依赖注入可显式构造 `PathLayout`。
+4. 兼容环境变量只在 `base_utils/paths.py` 内读取，不属于公开 CLI 接口。
 
-保留以下兼容变量一个迁移周期：
+以下变量仅作为测试和迁移兼容入口：
 
 ```text
 GOST_THREAD_CONFIG_DIR
@@ -587,7 +588,6 @@ gost-thread miners status
 新的 systemd 单元不再让 `/bin/sh` 展开 `.env` 参数，而是调用 Python：
 
 ```ini
-Environment=GOST_THREAD_SCOPE=system
 ExecStart=/opt/gost_thread/.venv/bin/gost-thread service exec gost-client
 ```
 
@@ -611,7 +611,7 @@ worker 和 profile 处理还应保持当前 KRig 特例：
 
 - KRig 使用官方 TLS hostname。
 - 对应的本地 GOST 监听端口由 profile 计算。
-- iptables 重定向只在 system scope 下启用。
+- iptables 重定向只在 root/system 部署路径下启用。
 - direct mode 继续拒绝主机级重定向。
 
 ## 10. 兼容和迁移步骤

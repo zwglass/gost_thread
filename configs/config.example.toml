@@ -13,7 +13,6 @@ port = 8765
 log_level = "info"
 access_log = true
 role = "standalone"
-scope = "user"
 use_sudo = false
 systemctl = ""
 timeout = 60
@@ -70,7 +69,7 @@ target_host = "eu1.alphapool.tech"
 target_port = 5566
 
 [profiles.pearlhash]
-target_host = "pool.pearlhash.xyz"
+target_host = "pearl-eu-1.pearlhash.io"
 target_port = 9000
 
 [profiles.pearlfortune]

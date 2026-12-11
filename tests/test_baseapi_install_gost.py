@@ -59,8 +59,8 @@ class BaseApiInstallGostTests(unittest.TestCase):
             (self.systemd_template_dir / name).write_text(
                 (
                     "[Service]\n"
-                    "Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@\n"
-                    f"ExecStart=@PYTHON@ -m gost_thread services {name}\n"
+                    f"ExecStart=@PYTHON@ -m gost_thread "
+                    f"services exec {name.removesuffix('.toml.service')}\n"
                 ),
                 encoding="utf-8",
             )

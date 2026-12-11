@@ -23,6 +23,13 @@ GATEWAY_DB_FILE_NAME: Final = "gateway.sqlite3"
 NODE_AUTH_FILE_NAME: Final = "node-auth.toml"
 RUNTIME_STATE_FILE_NAME: Final = "runtime.toml"
 DEPLOYMENT_CONFIG_DIR: Final = Path("/etc/gost-thread")
+SYSTEM_DATA_DIR: Final = Path("/var/lib/gost-thread")
+SYSTEM_CACHE_DIR: Final = Path("/var/cache/gost-thread")
+SYSTEM_STATE_DIR: Final = SYSTEM_DATA_DIR
+SYSTEM_LOG_DIR: Final = Path("/var/log/gost-thread")
+SYSTEM_RUNTIME_DIR: Final = Path("/run/gost-thread")
+SYSTEM_SYSTEMD_DIR: Final = Path("/etc/systemd/system")
+PROJECT_DIR: Final = Path(__file__).resolve().parents[3]
 
 _MINER_ID_RE: Final = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -108,6 +115,8 @@ class PathLayout:
         gateway_db: str | os.PathLike[str] | None = None,
         node_auth_file: str | os.PathLike[str] | None = None,
         runtime_state_file: str | os.PathLike[str] | None = None,
+        project_dir: str | os.PathLike[str] | None = None,
+        systemd_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         self.scope = AppScope.parse(scope)
         self._platform_dirs = PlatformDirs(
@@ -182,6 +191,33 @@ class PathLayout:
             else self.safe_join(self.config_dir, RUNTIME_STATE_FILE_NAME),
             "runtime_state_file",
         )
+        self.project_dir = self._resolve_directory(
+            project_dir if project_dir is not None else PROJECT_DIR,
+            "project_dir",
+        )
+        self.template_dir = self.project_dir
+        self.config_template_dir = self.safe_join(
+            self.project_dir,
+            "configs",
+        )
+        self.systemd_template_dir = self.safe_join(
+            self.project_dir,
+            "systemd",
+        )
+        self.systemd_dir = self._resolve_directory(
+            systemd_dir
+            if systemd_dir is not None
+            else (
+                SYSTEM_SYSTEMD_DIR
+                if self.scope is AppScope.SYSTEM
+                else self.safe_join(
+                    Path(self._platform_dirs.user_config_dir),
+                    "systemd",
+                    "user",
+                )
+            ),
+            "systemd_dir",
+        )
 
         self._directories = {
             DirectoryKind.CONFIG: self.config_dir,
@@ -205,23 +241,33 @@ class PathLayout:
         }
 
     @classmethod
-    def from_environment(
+    def current(
         cls,
         *,
         scope: AppScope | str | None = None,
         environ: Mapping[str, str] | None = None,
+        euid: int | None = None,
     ) -> PathLayout:
-        """Build a layout from explicit scope or supported compatibility vars.
+        """Resolve the process layout without any CLI path configuration.
 
-        Directory-specific variables take precedence over ``platformdirs``
-        defaults. ``GOST_THREAD_MINERS_DIR`` takes precedence over the legacy
-        ``PEARL_MINERS_DIR`` variable.
+        Root processes use system paths and ordinary users use user paths.
+        Environment path overrides remain available as a compatibility and
+        test seam, but they are parsed only here.
         """
 
         values = os.environ if environ is None else environ
         selected_scope = scope
         if selected_scope is None:
-            selected_scope = values.get("GOST_THREAD_SCOPE", AppScope.USER)
+            selected_scope = values.get("GOST_THREAD_SCOPE")
+        if selected_scope is None:
+            effective_uid = (
+                getattr(os, "geteuid", lambda: 1)()
+                if euid is None
+                else euid
+            )
+            selected_scope = (
+                AppScope.SYSTEM if effective_uid == 0 else AppScope.USER
+            )
 
         miners_dir = _environment_path(values, "GOST_THREAD_MINERS_DIR")
         if miners_dir is None:
@@ -257,17 +303,30 @@ class PathLayout:
                 values,
                 "GOST_THREAD_RUNTIME_STATE_FILE",
             ),
+            project_dir=_environment_path(values, "GOST_THREAD_PROJECT_DIR"),
+            systemd_dir=_environment_path(values, "GOST_THREAD_SYSTEMD_DIR"),
         )
+
+    @classmethod
+    def from_environment(
+        cls,
+        *,
+        scope: AppScope | str | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> PathLayout:
+        """Compatibility alias for the centralized current layout resolver."""
+
+        return cls.current(scope=scope, environ=environ)
 
     def _platform_defaults(self) -> dict[str, Path]:
         if self.scope is AppScope.SYSTEM:
             return {
-                "config": Path(self._platform_dirs.site_config_dir),
-                "data": Path(self._platform_dirs.site_data_dir),
-                "cache": Path(self._platform_dirs.site_cache_dir),
-                "state": Path(self._platform_dirs.site_state_dir),
-                "log": Path(self._platform_dirs.site_log_dir),
-                "runtime": Path(self._platform_dirs.site_runtime_dir),
+                "config": DEPLOYMENT_CONFIG_DIR,
+                "data": SYSTEM_DATA_DIR,
+                "cache": SYSTEM_CACHE_DIR,
+                "state": SYSTEM_STATE_DIR,
+                "log": SYSTEM_LOG_DIR,
+                "runtime": SYSTEM_RUNTIME_DIR,
             }
         return {
             "config": Path(self._platform_dirs.user_config_dir),

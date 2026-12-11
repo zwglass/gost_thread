@@ -24,9 +24,14 @@ from gost_thread.base_apis.baseapi_status import (
     GOST_CLIENT_SERVICE,
     GOST_SERVER_SERVICE,
 )
+from gost_thread.base_utils.paths import (
+    DEPLOYMENT_CONFIG_DIR,
+    SYSTEM_SYSTEMD_DIR,
+    PathLayout,
+)
 
-DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
-DEFAULT_SYSTEMD_DIR: Final = Path("/etc/systemd/system")
+DEFAULT_CONFIG_DIR: Final = DEPLOYMENT_CONFIG_DIR
+DEFAULT_SYSTEMD_DIR: Final = SYSTEM_SYSTEMD_DIR
 DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 DEFAULT_CONFIG_DIRECTORY_MODE: Final = 0o755
 DEFAULT_CONFIG_FILE_MODE: Final = 0o644
@@ -132,28 +137,6 @@ class GostInstallResult:
             "warning": self.warning,
             "succeeded": self.succeeded,
         }
-
-
-def _default_project_dir(environment: Mapping[str, str]) -> Path:
-    configured = environment.get("GOST_THREAD_PROJECT_DIR")
-    candidates = [
-        Path(configured) if configured else None,
-        Path(__file__).resolve().parents[3],
-        Path.cwd(),
-    ]
-    for candidate in candidates:
-        if candidate is None:
-            continue
-        if (
-            (candidate / "configs").is_dir()
-            and (candidate / "systemd/gost-server.toml.service").is_file()
-            and (
-                (candidate / "configs/config.toml").is_file()
-                or (candidate / "configs/config.example.toml").is_file()
-            )
-        ):
-            return candidate
-    return Path(__file__).resolve().parents[3]
 
 
 def _systemctl_arguments(
@@ -288,28 +271,27 @@ class BaseApiInstallGost:
         environ: Mapping[str, str] | None = None,
         require_root: bool = True,
         gost_bin: str | os.PathLike[str] | None = None,
+        layout: PathLayout | None = None,
     ) -> None:
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
 
         environment = dict(os.environ if environ is None else environ)
+        selected_layout = layout or PathLayout.current(environ=environment)
         selected_project_dir = Path(
             project_dir
             if project_dir is not None
-            else _default_project_dir(environment)
+            else selected_layout.project_dir
         )
         self.config_dir = Path(
             config_dir
             if config_dir is not None
-            else environment.get(
-                "GOST_THREAD_CONFIG_DIR",
-                str(DEFAULT_CONFIG_DIR),
-            )
+            else selected_layout.config_dir
         )
         self.template_dir = Path(
             template_dir
             if template_dir is not None
-            else selected_project_dir / "configs"
+            else selected_layout.config_template_dir
         )
         self.toml_config_file = self.config_dir / "config.toml"
         self.toml_template_file = (
@@ -326,15 +308,12 @@ class BaseApiInstallGost:
         self.systemd_dir = Path(
             systemd_dir
             if systemd_dir is not None
-            else environment.get(
-                "GOST_THREAD_SYSTEMD_DIR",
-                str(DEFAULT_SYSTEMD_DIR),
-            )
+            else selected_layout.systemd_dir
         )
         self.systemd_template_dir = Path(
             systemd_template_dir
             if systemd_template_dir is not None
-            else selected_project_dir / "systemd"
+            else selected_layout.systemd_template_dir
         )
         self.role = GostRole.parse(role)
         self.use_systemd = use_systemd
@@ -555,9 +534,6 @@ class BaseApiInstallGost:
             content = content.replace(
                 "@PYTHON@",
                 sys.executable,
-            ).replace(
-                "@CONFIG_DIR@",
-                str(self.config_dir),
             )
             _install_text(
                 content,
@@ -659,6 +635,7 @@ def install_gost(
     environ: Mapping[str, str] | None = None,
     require_root: bool = True,
     gost_bin: str | os.PathLike[str] | None = None,
+    layout: PathLayout | None = None,
 ) -> GostInstallResult:
     """Install GOST configs and services through the native Python API."""
 
@@ -676,6 +653,7 @@ def install_gost(
         environ=environ,
         require_root=require_root,
         gost_bin=gost_bin,
+        layout=layout,
     )
     return installer.install(no_systemd=no_systemd)
 
@@ -688,6 +666,7 @@ def get_gost_bin_path(
     require_executable: bool = True,
     environ: Mapping[str, str] | None = None,
     gost_bin: str | os.PathLike[str] | None = None,
+    layout: PathLayout | None = None,
 ) -> Path:
     """Return the resolved GOST executable path."""
 
@@ -697,6 +676,7 @@ def get_gost_bin_path(
         template_dir=template_dir,
         environ=environ,
         gost_bin=gost_bin,
+        layout=layout,
     )
     return installer.get_gost_bin_path(
         require_executable=require_executable,
@@ -710,6 +690,7 @@ def get_gost_bin_path_info(
     template_dir: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
     gost_bin: str | os.PathLike[str] | None = None,
+    layout: PathLayout | None = None,
 ) -> dict[str, Any]:
     """Return the resolved GOST executable path and source."""
 
@@ -719,6 +700,7 @@ def get_gost_bin_path_info(
         template_dir=template_dir,
         environ=environ,
         gost_bin=gost_bin,
+        layout=layout,
     )
     return installer.get_gost_bin_path_info()
 

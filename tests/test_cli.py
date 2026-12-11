@@ -64,6 +64,22 @@ class CliTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.config_dir = self.root / "config"
         self.config_dir.mkdir()
+        self.environment = mock.patch.dict(
+            os.environ,
+            {
+                "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                "GOST_THREAD_DATA_DIR": str(self.root / "data"),
+                "GOST_THREAD_CACHE_DIR": str(self.root / "cache"),
+                "GOST_THREAD_STATE_DIR": str(self.root / "state"),
+                "GOST_THREAD_LOG_DIR": str(self.root / "log"),
+                "GOST_THREAD_RUNTIME_DIR": str(self.root / "run"),
+                "GOST_THREAD_MINERS_DIR": str(self.root / "miners"),
+                "GOST_THREAD_SYSTEMD_DIR": str(self.root / "systemd"),
+                "GOST_THREAD_PROJECT_DIR": str(PROJECT_ROOT),
+                "GOST_THREAD_SCOPE": "user",
+            },
+        )
+        self.environment.start()
         shutil.copyfile(
             PROJECT_ROOT / "configs/config.example.toml",
             self.config_dir / "config.toml",
@@ -74,15 +90,11 @@ class CliTests(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
+        self.environment.stop()
         self.temporary.cleanup()
 
     def common(self) -> tuple[str, ...]:
-        return (
-            "--config-dir",
-            str(self.config_dir),
-            "--project-dir",
-            str(PROJECT_ROOT),
-        )
+        return ()
 
     def test_global_json_lists_profiles(self) -> None:
         code, stdout, stderr = run_cli(
@@ -143,8 +155,6 @@ class CliTests(unittest.TestCase):
             "status",
             "srbminer",
             "--json",
-            "--miners-dir",
-            str(miners_dir),
         )
 
         payload = json.loads(stdout)
@@ -281,17 +291,13 @@ class CliTests(unittest.TestCase):
                 "install",
                 "alpha-miner",
                 "--install-service",
-                "--systemd-dir",
-                str(systemd_dir),
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
         installer.install_service.assert_called_once_with(
             systemd_dir=systemd_dir.resolve(),
             systemctl_command=None,
-            use_sudo=True,
+            use_sudo=False,
             timeout=30.0,
         )
 
@@ -319,8 +325,6 @@ class CliTests(unittest.TestCase):
                 "--role",
                 "client",
                 "--no-systemd",
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -330,7 +334,9 @@ class CliTests(unittest.TestCase):
             no_systemd=True,
             config_dir=self.config_dir.resolve(),
             project_dir=PROJECT_ROOT,
-            systemd_dir=None,
+            template_dir=PROJECT_ROOT / "configs",
+            systemd_dir=(self.root / "systemd").resolve(),
+            systemd_template_dir=PROJECT_ROOT / "systemd",
             systemctl_command=None,
             timeout=30.0,
         )
@@ -412,8 +418,6 @@ class CliTests(unittest.TestCase):
         code, stdout, _stderr = run_cli(
             "config",
             "validate",
-            "--config-dir",
-            str(self.config_dir),
             "--json",
         )
         validated = json.loads(stdout)
@@ -423,8 +427,6 @@ class CliTests(unittest.TestCase):
         code, stdout, _stderr = run_cli(
             "config",
             "show",
-            "--config-dir",
-            str(self.config_dir),
             "--json",
         )
         shown = json.loads(stdout)
@@ -449,6 +451,66 @@ class CliTests(unittest.TestCase):
 
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("unrecognized arguments", stderr.getvalue())
+
+    def test_path_options_are_not_public_cli_interface(self) -> None:
+        cases = (
+            ("status", "--scope", "system"),
+            ("install", "--config-dir", "/tmp/config"),
+            ("start", "--project-dir", "/tmp/project"),
+            ("miners", "status", "--miners-dir", "/tmp/miners"),
+            ("config", "show", "--config-file", "/tmp/config.toml"),
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                    main(arguments)
+
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("unrecognized arguments", stderr.getvalue())
+
+    def test_top_level_install_uses_current_path_layout(self) -> None:
+        expected = GostInstallResult(
+            status=GostInstallStatus.CONFIG_ONLY,
+            role=GostRole.CLIENT,
+            gost_bin=self.root / "bin/gost",
+            config_dir=self.config_dir.resolve(),
+        )
+        with (
+            mock.patch(
+                "gost_thread.cli.install_gost",
+                return_value=expected,
+            ) as install,
+            mock.patch(
+                "gost_thread.cli._run_miner_install",
+                return_value=0,
+            ) as install_miners,
+        ):
+            code, stdout, stderr = run_cli(
+                "install",
+                "--role",
+                "client",
+                "--no-systemd",
+                "--json",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertTrue(json.loads(stdout)["ok"])
+        install.assert_called_once_with(
+            role="client",
+            no_systemd=True,
+            config_dir=self.config_dir.resolve(),
+            project_dir=PROJECT_ROOT,
+            template_dir=PROJECT_ROOT / "configs",
+            systemd_dir=(self.root / "systemd").resolve(),
+            systemd_template_dir=PROJECT_ROOT / "systemd",
+            systemctl_command=None,
+            timeout=30.0,
+        )
+        self.assertFalse(
+            install_miners.call_args.kwargs["install_service"]
+        )
 
     def test_api_serve_reads_runtime_settings_from_config_file(self) -> None:
         config_path = self.config_dir / "config.toml"
@@ -494,8 +556,6 @@ class CliTests(unittest.TestCase):
             code, _stdout, stderr = run_cli(
                 "api",
                 "serve",
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -542,8 +602,6 @@ class CliTests(unittest.TestCase):
                 code, _stdout, stderr = run_cli(
                     "api",
                     "serve",
-                    "--project-dir",
-                    str(PROJECT_ROOT),
                     "--host",
                     "127.0.0.2",
                     "--port",
@@ -603,8 +661,6 @@ class CliTests(unittest.TestCase):
             code, _stdout, stderr = run_cli(
                 "api",
                 "serve",
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -635,8 +691,6 @@ class CliTests(unittest.TestCase):
             code, _stdout, stderr = run_cli(
                 "api",
                 "serve",
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 1)
@@ -650,7 +704,6 @@ class CliTests(unittest.TestCase):
                 "role": "node",
                 "host": "0.0.0.0",
                 "port": 8765,
-                "scope": "user",
                 "use_sudo": False,
             }
         )
@@ -712,10 +765,6 @@ class CliTests(unittest.TestCase):
                 "peryn",
                 "--miner",
                 "onezerominer",
-                "--config-dir",
-                str(self.config_dir),
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -749,8 +798,6 @@ class CliTests(unittest.TestCase):
                 "peryn",
                 "--miner",
                 "onezerominer",
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -763,6 +810,42 @@ class CliTests(unittest.TestCase):
             start_class.call_args.kwargs["config_dir"],
             self.config_dir.resolve(),
         )
+
+    def test_top_level_start_and_stop_use_standard_handlers(self) -> None:
+        start_result = mock.Mock(
+            succeeded=True,
+            message="Started pearl-miner.service",
+            error=None,
+        )
+        stop_result = mock.Mock(
+            succeeded=True,
+            message="Stopped pearl-miner.service",
+            error=None,
+        )
+        with mock.patch(
+            "gost_thread.cli.BaseApiStartMiners",
+        ) as start_class:
+            start_class.return_value.start_miner.return_value = start_result
+            start_code, start_stdout, start_stderr = run_cli(
+                "start",
+                "--pool",
+                "peryn",
+                "--miner",
+                "onezerominer",
+            )
+
+        with mock.patch(
+            "gost_thread.cli.stop_miner",
+            return_value=stop_result,
+        ):
+            stop_code, stop_stdout, stop_stderr = run_cli("stop")
+
+        self.assertEqual(start_code, 0)
+        self.assertEqual(start_stdout, "Started pearl-miner.service\n")
+        self.assertEqual(start_stderr, "")
+        self.assertEqual(stop_code, 0)
+        self.assertEqual(stop_stdout, "Stopped pearl-miner.service\n")
+        self.assertEqual(stop_stderr, "")
 
     def test_miners_start_overwrites_path_layout_config_from_project(
         self,
@@ -807,7 +890,10 @@ class CliTests(unittest.TestCase):
         with (
             mock.patch.dict(
                 os.environ,
-                {"GOST_THREAD_CONFIG_DIR": str(self.config_dir)},
+                {
+                    "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                    "GOST_THREAD_PROJECT_DIR": str(project_dir),
+                },
             ),
             mock.patch("gost_thread.cli.BaseApiStartMiners") as start_class,
         ):
@@ -815,8 +901,6 @@ class CliTests(unittest.TestCase):
             code, _stdout, stderr = run_cli(
                 "miners",
                 "start",
-                "--project-dir",
-                str(project_dir),
             )
 
         self.assertEqual(code, 0)
@@ -868,8 +952,6 @@ class CliTests(unittest.TestCase):
                 "worker-a",
                 "--endpoint",
                 "http://10.0.0.21:8765",
-                "--config-dir",
-                str(self.config_dir),
                 "--json",
             )
 
@@ -902,8 +984,6 @@ class CliTests(unittest.TestCase):
             "--miner",
             "onezerominer",
             "--no-restart",
-            "--config-dir",
-            str(self.config_dir),
             "--json",
         )
         self.assertEqual(code, 0)
@@ -922,10 +1002,6 @@ class CliTests(unittest.TestCase):
                 "services",
                 "exec",
                 "gost-client",
-                "--config-dir",
-                str(self.config_dir),
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 0)
@@ -948,10 +1024,6 @@ class CliTests(unittest.TestCase):
                 "services",
                 "exec",
                 "gost-client",
-                "--config-dir",
-                str(self.config_dir),
-                "--project-dir",
-                str(PROJECT_ROOT),
             )
 
         self.assertEqual(code, 1)
@@ -967,8 +1039,6 @@ class CliTests(unittest.TestCase):
             "--miner",
             "srbminer",
             "--no-restart",
-            "--config-dir",
-            str(self.config_dir),
             "--json",
         )
         self.assertEqual(code, 0)
@@ -986,10 +1056,6 @@ class CliTests(unittest.TestCase):
                 "services",
                 "exec",
                 "pearl-miner",
-                "--config-dir",
-                str(self.config_dir),
-                "--miners-dir",
-                str(miners_dir),
             )
 
         self.assertEqual(code, 0)

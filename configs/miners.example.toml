@@ -10,10 +10,10 @@ download_url = "https://pearl.alphapool.tech/downloads/alpha-miner"
 [[miners]]
 id = "wildrig"
 source = "github"
-github_repo = "andru-kun/wildrig-multi"
-asset_regex = "^wildrig-multi-linux-[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?\\.tar\\.gz$"
+github_repo = "andru-kun/wildrig-ng"
+asset_regex = "^wildrig-ng-linux-[0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?\\.tar\\.gz$"
 install_type = "archive-dir"
-binary_name = "wildrig-multi"
+binary_name = "wildrig-ng"
 
 [[miners]]
 id = "pearlfortune"

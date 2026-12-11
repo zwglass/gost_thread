@@ -25,7 +25,7 @@ from gost_thread.base_utils.client_endpoints import (
 )
 from gost_thread.base_utils.config_store import ConfigStore
 from gost_thread.base_utils.nvidia_gpu_status import default_command_runner
-from gost_thread.base_utils.paths import PathLayout
+from gost_thread.base_utils.paths import DEPLOYMENT_CONFIG_DIR, PathLayout
 from gost_thread.base_apis.baseapi_install_miners import BaseApiInstallMiners
 from gost_thread.base_apis.baseapi_profiles import (
     PROFILE_SPECS,
@@ -41,7 +41,7 @@ from gost_thread.config import (
     runtime_document,
 )
 
-DEFAULT_CONFIG_DIR: Final = Path("/etc/gost-thread")
+DEFAULT_CONFIG_DIR: Final = DEPLOYMENT_CONFIG_DIR
 DEFAULT_CONFIG_FILE_MODE: Final = 0o644
 DEFAULT_CONFIG_DIRECTORY_MODE: Final = 0o755
 DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 5.0
@@ -550,19 +550,6 @@ def _config_prefix(value: str) -> str:
     return value.upper().replace("-", "_")
 
 
-def _default_project_dir(environment: Mapping[str, str]) -> Path:
-    configured = environment.get("GOST_THREAD_PROJECT_DIR")
-    candidates = [
-        Path(configured) if configured else None,
-        Path(__file__).resolve().parents[3],
-        Path.cwd(),
-    ]
-    for candidate in candidates:
-        if candidate is not None and (candidate / "configs/config.toml").is_file():
-            return candidate
-    return Path(__file__).resolve().parents[3]
-
-
 def _validate_identifier(label: str, value: str) -> str:
     if not value or _IDENTIFIER_RE.fullmatch(value) is None:
         raise ProfileConfigError(f"Invalid {label} name: {value}")
@@ -592,20 +579,19 @@ class BaseApiSwitchProfile:
         command_runner: Any | None = None,
         environ: Mapping[str, str] | None = None,
         require_root: bool = True,
+        layout: PathLayout | None = None,
     ) -> None:
         environment = dict(os.environ if environ is None else environ)
+        selected_layout = layout or PathLayout.current(environ=environment)
         selected_config_dir = Path(
             config_dir
             if config_dir is not None
-            else environment.get(
-                "GOST_THREAD_CONFIG_DIR",
-                str(DEFAULT_CONFIG_DIR),
-            )
+            else selected_layout.config_dir
         )
         selected_project_dir = Path(
             project_dir
             if project_dir is not None
-            else _default_project_dir(environment)
+            else selected_layout.project_dir
         )
 
         self.config_dir = selected_config_dir
@@ -624,8 +610,10 @@ class BaseApiSwitchProfile:
             runtime_file
             if runtime_file is not None
             else PathLayout(
-                scope=environment.get("GOST_THREAD_SCOPE", "user"),
+                scope=selected_layout.scope,
                 config_dir=selected_config_dir.resolve(strict=False),
+                project_dir=selected_project_dir,
+                systemd_dir=selected_layout.systemd_dir,
             ).runtime_state_file
         )
         self.environment = environment
@@ -653,7 +641,7 @@ class BaseApiSwitchProfile:
                 )
             else:
                 manage_krig_redirect = (
-                    selected_config_dir == DEFAULT_CONFIG_DIR
+                    selected_config_dir == DEPLOYMENT_CONFIG_DIR
                 )
         self.manage_krig_redirect = manage_krig_redirect
         self.krig_redirect_script = Path(
@@ -1082,7 +1070,7 @@ class BaseApiSwitchProfile:
                 state.arrays[f"{prefix}_{miner_prefix}_ARGS"] = arguments
 
     def _path_layout(self) -> PathLayout:
-        base = PathLayout.from_environment(environ=self.environment)
+        base = PathLayout.current(environ=self.environment)
         return PathLayout(
             scope=base.scope,
             config_dir=self.config_dir,

@@ -5,9 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@
-Environment=GOST_THREAD_SCOPE=@SCOPE@
-ExecStart=@PYTHON@ -m gost_thread api serve --project-dir @PROJECT_DIR@ --scope @SCOPE@ --no-sudo
+ExecStart=@PYTHON@ -m gost_thread api serve --no-sudo
 Restart=on-failure
 RestartSec=3
 

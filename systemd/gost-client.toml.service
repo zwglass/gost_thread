@@ -6,8 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=GOST_THREAD_CONFIG_DIR=@CONFIG_DIR@
-ExecStart=@PYTHON@ -m gost_thread services exec gost-client --config-dir @CONFIG_DIR@
+ExecStart=@PYTHON@ -m gost_thread services exec gost-client
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576

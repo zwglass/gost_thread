@@ -431,15 +431,15 @@ CLI. Install dependencies and use:
 
 ```bash
 uv sync --locked
-.venv/bin/gost-thread config validate
-.venv/bin/gost-thread miners install --all --install-service
-.venv/bin/gost-thread services install --role client
+sudo .venv/bin/gost-thread install --role client
+sudo .venv/bin/gost-thread start --pool pearlhash --miner wildrig
 ```
 
-Configuration paths come from `PathLayout`. Without `--scope` or
-`--config-dir`, miner installation, miner startup, and service installation all
-use the user configuration directory. Use `--scope system` consistently for a
-system-wide deployment. Systemd units default to `/etc/systemd/system`.
+All runtime paths come from `PathLayout` in `base_utils/paths.py`. The CLI does
+not accept path overrides. A normal user process uses user platform paths; a
+root process, normally started with `sudo`, uses `/etc/gost-thread`,
+`/var/lib/gost-thread`, `/var/cache/gost-thread`, `/var/log/gost-thread`, and
+`/etc/systemd/system`.
 
 ## Nvidia GPU Power Limit
 

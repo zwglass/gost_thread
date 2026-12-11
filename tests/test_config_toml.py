@@ -75,7 +75,6 @@ class TomlConfigurationTests(unittest.TestCase):
                 "log_level": "debug",
                 "access_log": False,
                 "role": "gateway",
-                "scope": "system",
                 "use_sudo": False,
                 "systemctl": "/usr/bin/systemctl",
                 "timeout": 45,
@@ -116,7 +115,6 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertEqual(config.api.log_level, "debug")
         self.assertFalse(config.api.access_log)
         self.assertEqual(config.api.role, "gateway")
-        self.assertEqual(config.api.scope, "system")
         self.assertFalse(config.api.use_sudo)
         self.assertEqual(config.api.systemctl, "/usr/bin/systemctl")
         self.assertEqual(config.api.timeout, 45)
@@ -147,11 +145,18 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertNotIn("shared-bootstrap-key", shown)
 
     def test_api_runtime_paths_are_rejected(self) -> None:
-        document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
-        document["api"]["gateway_db"] = "/tmp/gateway.sqlite3"
+        for key, value in (
+            ("gateway_db", "/tmp/gateway.sqlite3"),
+            ("scope", "system"),
+        ):
+            with self.subTest(key=key):
+                document = tomllib.loads(
+                    self.config_file.read_text(encoding="utf-8")
+                )
+                document["api"][key] = value
 
-        with self.assertRaisesRegex(ValueError, "must not configure"):
-            validate_app_document(document)
+                with self.assertRaisesRegex(ValueError, "must not configure"):
+                    validate_app_document(document)
 
     def test_node_authentication_uses_a_separate_toml_file(self) -> None:
         auth_file = self.root / "node-auth.toml"

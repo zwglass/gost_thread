@@ -12,12 +12,18 @@ from platformdirs import PlatformDirs
 
 from gost_thread.base_utils.paths import (
     AppScope,
+    DEPLOYMENT_CONFIG_DIR,
     DirectoryKind,
     FileKind,
     InvalidPathError,
     PathLayout,
     PathLayoutError,
     PathOutsideRootError,
+    SYSTEM_CACHE_DIR,
+    SYSTEM_DATA_DIR,
+    SYSTEM_LOG_DIR,
+    SYSTEM_RUNTIME_DIR,
+    SYSTEM_SYSTEMD_DIR,
     deployment_config_dir,
 )
 
@@ -52,24 +58,50 @@ class PathLayoutTests(unittest.TestCase):
             Path(expected.user_config_dir) / "node-auth.toml",
         )
 
-    def test_system_scope_uses_site_directories(self) -> None:
+    def test_system_scope_uses_central_system_directories(self) -> None:
         layout = PathLayout(scope=AppScope.SYSTEM)
-        expected = PlatformDirs(
-            "gost-thread",
-            appauthor=False,
-            multipath=False,
-            opinion=True,
-        )
 
-        self.assertEqual(layout.config_dir, Path(expected.site_config_dir))
-        self.assertEqual(layout.data_dir, Path(expected.site_data_dir))
-        self.assertEqual(layout.cache_dir, Path(expected.site_cache_dir))
-        self.assertEqual(layout.state_dir, Path(expected.site_state_dir))
-        self.assertEqual(layout.log_dir, Path(expected.site_log_dir))
-        self.assertEqual(layout.runtime_dir, Path(expected.site_runtime_dir))
+        self.assertEqual(
+            layout.config_dir,
+            DEPLOYMENT_CONFIG_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.data_dir,
+            SYSTEM_DATA_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.cache_dir,
+            SYSTEM_CACHE_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.state_dir,
+            SYSTEM_DATA_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.log_dir,
+            SYSTEM_LOG_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.runtime_dir,
+            SYSTEM_RUNTIME_DIR.resolve(strict=False),
+        )
+        self.assertEqual(
+            layout.systemd_dir,
+            SYSTEM_SYSTEMD_DIR.resolve(strict=False),
+        )
         self.assertEqual(
             layout.runtime_state_file,
-            Path(expected.site_config_dir) / "runtime.toml",
+            DEPLOYMENT_CONFIG_DIR.resolve(strict=False) / "runtime.toml",
+        )
+
+    def test_current_layout_selects_scope_from_effective_user(self) -> None:
+        self.assertEqual(
+            PathLayout.current(environ={}, euid=0).scope,
+            AppScope.SYSTEM,
+        )
+        self.assertEqual(
+            PathLayout.current(environ={}, euid=1000).scope,
+            AppScope.USER,
         )
 
     def test_managed_files_and_subdirectories_are_derived(self) -> None:

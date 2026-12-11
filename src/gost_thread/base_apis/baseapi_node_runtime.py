@@ -24,11 +24,11 @@ from gost_thread.base_apis.baseapi_service_control import (
     validate_service_name,
 )
 from gost_thread.base_utils.config_store import ConfigStore
-from gost_thread.base_utils.paths import PathLayout
+from gost_thread.base_utils.paths import SYSTEM_SYSTEMD_DIR, PathLayout
 from gost_thread.config import AppConfig, node_auth_document
 
 GOST_API_SERVICE = "gost-thread-api.service"
-DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
+DEFAULT_SYSTEMD_DIR = SYSTEM_SYSTEMD_DIR
 DEFAULT_READY_ATTEMPTS = 20
 DEFAULT_READY_DELAY_SECONDS = 0.25
 
@@ -71,9 +71,12 @@ def ensure_node_enrollment(
     """Create node credentials from the shared key and endpoint in config.toml."""
 
     selected_config_dir = Path(config_dir).resolve(strict=False)
+    current_layout = PathLayout.current()
     node_auth_file = PathLayout(
-        scope=config.api.scope,
+        scope=current_layout.scope,
         config_dir=selected_config_dir,
+        project_dir=current_layout.project_dir,
+        systemd_dir=current_layout.systemd_dir,
     ).node_auth_file
     existing_document: dict[str, Any] | None = None
     if node_auth_file.is_file():
@@ -209,11 +212,11 @@ class BaseApiNodeRuntime:
     def __init__(
         self,
         *,
-        config_dir: str | Path,
-        project_dir: str | Path,
+        config_dir: str | Path | None = None,
+        project_dir: str | Path | None = None,
         api_host: str,
         api_port: int,
-        scope: str,
+        scope: str | None = None,
         systemd_dir: str | Path | None = None,
         systemctl_command: str | Sequence[str] | None = None,
         use_sudo: bool = False,
@@ -225,18 +228,24 @@ class BaseApiNodeRuntime:
         health_probe: HealthProbe | None = None,
         sleep: SleepFunction = time.sleep,
         python_executable: str | Path | None = None,
+        layout: PathLayout | None = None,
     ) -> None:
         if ready_attempts < 1:
             raise ValueError("ready_attempts must be at least one")
         if ready_delay < 0:
             raise ValueError("ready_delay must not be negative")
-        self.config_dir = Path(config_dir).resolve(strict=False)
-        self.project_dir = Path(project_dir).resolve(strict=False)
+        self.layout = layout or PathLayout.current()
+        self.config_dir = Path(
+            config_dir or self.layout.config_dir
+        ).resolve(strict=False)
+        self.project_dir = Path(
+            project_dir or self.layout.project_dir
+        ).resolve(strict=False)
         self.api_host = api_host.strip()
         self.api_port = api_port
-        self.scope = scope
+        self.scope = scope or self.layout.scope.value
         self.systemd_dir = Path(
-            systemd_dir or DEFAULT_SYSTEMD_DIR
+            systemd_dir or self.layout.systemd_dir
         ).resolve(strict=False)
         self.systemctl_command = _command_arguments(systemctl_command)
         self.use_sudo = use_sudo
@@ -286,7 +295,7 @@ class BaseApiNodeRuntime:
 
     def install_service(self) -> Path:
         template = (
-            self.project_dir / "systemd" / "gost-thread-api.service"
+            self.layout.systemd_template_dir / "gost-thread-api.service"
         )
         try:
             content = template.read_text(encoding="utf-8")
@@ -294,12 +303,7 @@ class BaseApiNodeRuntime:
             raise NodeRuntimeError(
                 f"unable to read API service template {template}: {exc}"
             ) from exc
-        rendered = (
-            content.replace("@PYTHON@", str(self.python_executable))
-            .replace("@PROJECT_DIR@", str(self.project_dir))
-            .replace("@CONFIG_DIR@", str(self.config_dir))
-            .replace("@SCOPE@", self.scope)
-        )
+        rendered = content.replace("@PYTHON@", str(self.python_executable))
         destination = self.systemd_dir / self.service_name
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None

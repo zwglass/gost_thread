@@ -39,7 +39,6 @@ port = 8766
 log_level = "info"
 access_log = true
 role = "gateway"
-scope = "system"
 use_sudo = false
 timeout = 60
 signature_max_age = 60
@@ -71,7 +70,7 @@ allow_node_http = false
 
 网关数据库默认使用 `PathLayout.state_dir / gateway.sqlite3`，由
 `src/gost_thread/base_utils/paths.py` 统一解析，不能在 TOML 中配置任意路径。
-`scope = "system"` 时使用系统级状态目录；单用户开发可使用 `"user"`。
+root 进程使用系统级状态目录；普通用户进程使用用户状态目录。
 
 生成主密钥：
 
@@ -100,8 +99,7 @@ IP 和 CIDR。配置后，节点只接受本机 loopback 或列表内的直连�
 启动：
 
 ```bash
-uv run gost-thread api serve \
-  --scope system
+sudo .venv/bin/gost-thread api serve
 ```
 
 网关配置了 OIDC 后，绑定非 loopback 地址不要求
@@ -193,7 +191,6 @@ Content-Type: application/json
 host = "0.0.0.0"
 port = 8765
 role = "node"
-scope = "system"
 use_sudo = false
 
 [api.gateway]
@@ -207,11 +204,9 @@ allow_node_http = false
 启动矿工即可完成首次注册、启动节点 FastAPI 和启动矿工：
 
 ```bash
-sudo uv run gost-thread miners start \
+sudo .venv/bin/gost-thread start \
   --pool peryn \
-  --miner onezerominer \
-  --config-dir /etc/gost-thread \
-  --project-dir /opt/gost_thread
+  --miner onezerominer
 ```
 
 `miners start` 会依次：
@@ -254,7 +249,7 @@ signing_key = "<网关派生的节点独立签名密钥>"
 节点 API 的 systemd 服务由 `miners start` 管理。也可以单独启动 FastAPI：
 
 ```bash
-uv run gost-thread api serve --scope system
+sudo .venv/bin/gost-thread api serve
 ```
 
 `GOST_THREAD_MINER_DOWNLOAD_SOURCE` 支持 `gateway`、`github` 和 `auto`。

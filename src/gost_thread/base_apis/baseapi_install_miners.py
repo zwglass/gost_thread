@@ -31,7 +31,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.base_utils.paths import PathLayout
 from gost_thread.base_utils.request_signature import sign_request
 from gost_thread.config import ConfigError, load_miner_catalog
 
@@ -381,9 +381,7 @@ class BaseApiInstallMiners:
         if retry_delay < 0:
             raise ValueError("retry_delay must not be negative")
 
-        # The default is deliberately independent of legacy PEARL_MINERS_DIR
-        # overrides: every Python-managed miner lives below user_data_dir.
-        self.layout = layout or PathLayout(scope=AppScope.USER)
+        self.layout = layout or PathLayout.current(environ=environ)
         self.github_api_base = github_api_base.rstrip("/")
         self.timeout = timeout
         self.retries = retries
@@ -843,7 +841,7 @@ class BaseApiInstallMiners:
         self,
         *,
         config_dir: str | os.PathLike[str] | None = None,
-        systemd_dir: str | os.PathLike[str],
+        systemd_dir: str | os.PathLike[str] | None = None,
         template_file: str | os.PathLike[str] | None = None,
         python_executable: str | os.PathLike[str] | None = None,
         systemctl_command: str | Sequence[str] | None = None,
@@ -857,8 +855,8 @@ class BaseApiInstallMiners:
         selected_template = Path(
             template_file
             if template_file is not None
-            else Path(__file__).resolve().parents[3]
-            / "systemd/pearl-miner.toml.service"
+            else self.layout.systemd_template_dir
+            / "pearl-miner.toml.service"
         )
         try:
             content = selected_template.read_text(encoding="utf-8")
@@ -866,24 +864,14 @@ class BaseApiInstallMiners:
             raise MinerInstallError(
                 f"Unable to read miner service template {selected_template}: {exc}"
             ) from exc
-        selected_config_dir = Path(
-            config_dir if config_dir is not None else self.layout.config_dir
-        ).resolve(strict=False)
         rendered = content.replace(
             "@PYTHON@",
             str(python_executable or sys.executable),
-        ).replace(
-            "@CONFIG_DIR@",
-            str(selected_config_dir),
-        ).replace(
-            "@SCOPE@",
-            self.layout.scope.value,
-        ).replace(
-            "@MINERS_DIR@",
-            str(self.layout.miners_dir),
         )
 
-        unit_file = Path(systemd_dir) / "pearl-miner.service"
+        unit_file = Path(systemd_dir or self.layout.systemd_dir) / (
+            "pearl-miner.service"
+        )
         unit_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = unit_file.with_name(f".{unit_file.name}.tmp")
         try:

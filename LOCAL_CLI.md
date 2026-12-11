@@ -18,9 +18,6 @@ uv run python -m gost_thread --help
 
 ```text
 --json                 输出 JSON 信封
---config-dir PATH      覆盖 config.toml、miners.toml 和 runtime.toml 所在目录
-                       （api serve 除外）
---project-dir PATH     覆盖包含 configs/、systemd/ 的项目目录
 --systemctl COMMAND    覆盖 systemctl 命令
 --timeout SECONDS      覆盖本次操作超时
 --no-sudo              系统服务操作不自动添加 sudo
@@ -57,9 +54,8 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 `active_pool` 和 `active_miner` 取自 `miners start --pool ... --miner ...`
 参数；生成的 `[client]` endpoint 来自 `config.toml` 的 `[gost.client]`，
 `[miner]` pool 和 argv 来自选中的 `[profiles.<pool>]` 及
-`[profile_defaults]`。运行时文件、GOST 配置和 systemd unit 中的
-`--config-dir` 都来自同一个 `PathLayout`。不传 `--config-dir` 时默认使用
-用户配置目录；需要系统范围路径时统一传入 `--scope system`。
+`[profile_defaults]`。运行时文件、GOST 配置和 systemd unit 的路径全部来自
+同一个 `PathLayout`，CLI 不接受路径参数。
 
 ## 前台运行
 
@@ -74,7 +70,7 @@ direct runner 已完全由 Python 实现，不读写 env 运行状态：
 需要安装矿工 systemd 服务时：
 
 ```bash
-sudo .venv/bin/gost-thread miners install --all --install-service
+sudo .venv/bin/gost-thread install
 ```
 
 `--json` 也可以放在子命令前：
@@ -200,13 +196,8 @@ uv run gost-thread miners status --json
 uv run gost-thread miners status srbminer wildrig
 ```
 
-默认安装位置来自 `PathLayout`。开发和测试可显式指定目录：
-
-```bash
-uv run gost-thread miners status \
-  --miners-dir "$PWD/test-miners" \
-  --json
-```
+默认安装位置来自 `PathLayout`。普通用户运行使用用户数据目录；`sudo` 运行使用
+`/var/lib/gost-thread/miners`。
 
 安装缺失矿工：
 
@@ -228,21 +219,18 @@ uv run gost-thread miners update --all
 uv run gost-thread miners update wildrig onezerominer
 ```
 
-部署环境可选择 system scope：
+系统范围部署直接使用 `sudo`，不再需要 scope 参数：
 
 ```bash
-sudo uv run gost-thread miners install \
-  --scope system \
-  --miners-dir /var/lib/gost-thread/miners \
-  --all
+sudo .venv/bin/gost-thread install
 ```
 
 启动矿工前先准备 GOST client：
 
 ```bash
-uv run gost-thread miners start
-uv run gost-thread miners start --pool peryn --miner onezerominer
-uv run gost-thread miners start \
+uv run gost-thread start
+uv run gost-thread start --pool peryn --miner onezerominer
+uv run gost-thread start \
   --pool peryn \
   --miner onezerominer \
   --miner-arg=--no-tui
@@ -317,10 +305,7 @@ sudo systemctl restart gost-client
 只安装配置，不安装 systemd：
 
 ```bash
-uv run gost-thread services install \
-  --role client \
-  --config-dir "$PWD/test-config" \
-  --no-systemd
+sudo .venv/bin/gost-thread install --role client --no-systemd
 ```
 
 查看 GOST server/client 状态：
@@ -364,44 +349,28 @@ api_token = "dev-token"
 然后启动：
 
 ```bash
-GOST_THREAD_CONFIG_DIR="$PWD/configs" \
-uv run gost-thread api serve \
-  --project-dir "$PWD"
+sudo .venv/bin/gost-thread api serve
 ```
 
 `--host`、`--port`、`--log-level` 和访问日志选项仍可用于临时覆盖
-`config.toml`。`api serve` 的配置路径由 `PathLayout` 解析，不接受
-`--config-dir` 或 `--config-file`。
+`config.toml`。`api serve` 的配置路径由 `PathLayout` 解析，不接受路径参数。
 
 Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 [HTTP_API.md](HTTP_API.md)。
 
 ## 7. 开发与部署路径
 
-`miners install --install-service`、`miners start` 和 `services install`
-都通过 `PathLayout` 解析配置目录。默认使用用户配置目录；统一传入
-`--scope system` 时使用系统配置目录。静态配置、`runtime.toml` 和生成的
-systemd service 因此不需要手工输入 `--config-dir` 也能保持一致。环境变量
-或命令行选项只用于自定义路径：
+`install`、`start` 和 `services install` 都通过 `PathLayout` 解析配置目录。
+普通用户进程使用 user 路径；root 进程使用 system 路径。systemd unit 不再接收
+任何路径参数：
 
 ```bash
-uv run gost-thread profiles list
-
-GOST_THREAD_SCOPE=system sudo -E .venv/bin/gost-thread profiles use luckypool \
-  --miner srbminer
+sudo .venv/bin/gost-thread profiles list
+sudo .venv/bin/gost-thread start --pool luckypool --miner srbminer
 ```
 
-也可以使用兼容环境变量：
-
-```bash
-export GOST_THREAD_CONFIG_DIR=/etc/gost-thread
-export GOST_THREAD_PROJECT_DIR=/opt/gost_thread
-export GOST_THREAD_SYSTEMCTL=/usr/bin/systemctl
-```
-
-`services install` 的配置目录来自 `PathLayout`；不传 `--scope` 时默认为
-用户配置目录。systemd unit 仍默认写入 `/etc/systemd/system`，因此通常是
-需要 root 的操作。
+需要覆盖 `systemctl` 命令时仍可使用 `--systemctl`，它不是路径参数。系统服务
+安装和运行通常需要 root 权限。
 
 ## 8. 当前兼容范围
 

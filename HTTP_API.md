@@ -32,9 +32,7 @@ cors_origins = ["*"]
 然后启动：
 
 ```bash
-GOST_THREAD_CONFIG_DIR="$PWD/configs" \
-uv run gost-thread api serve \
-  --project-dir "$PWD"
+sudo .venv/bin/gost-thread api serve
 ```
 
 启动后：
@@ -65,8 +63,8 @@ uv run uvicorn gost_thread.http_api.asgi:app \
 部署；正常启动应使用 `gost-thread api serve`。
 
 `api serve` 不从命令行接收配置目录或配置文件路径。配置文件位置由
-`PathLayout.from_environment()` 根据 scope 和环境变量统一解析；开发环境可以
-通过 `GOST_THREAD_CONFIG_DIR` 指向仓库内的 `configs`。
+`PathLayout.current()` 统一解析：root 进程读取 `/etc/gost-thread/config.toml`，
+普通用户进程读取当前平台的用户配置目录。
 
 ## 2. 鉴权
 
@@ -380,9 +378,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/gost_thread
-Environment=GOST_THREAD_SCOPE=system
-ExecStart=/opt/gost_thread/.venv/bin/gost-thread api serve \
-  --project-dir /opt/gost_thread
+ExecStart=/opt/gost_thread/.venv/bin/gost-thread api serve --no-sudo
 Restart=on-failure
 RestartSec=3
 

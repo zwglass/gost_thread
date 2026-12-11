@@ -1,7 +1,11 @@
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from gost_thread.base_apis.baseapi_profiles import get_miner_gpu_arguments
-from gost_thread.base_utils.paths import PathLayout
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(
@@ -26,7 +30,17 @@ from gost_thread.base_utils.paths import PathLayout
     ],
 )
 def test_get_gpu_args(miner, expect_args):
-    config_file = PathLayout().config_file
-    print(f"config_file - {config_file!s}")
-    gpu_args = get_miner_gpu_arguments(miner=miner, config_file=config_file)
+    def command_runner(arguments, *, timeout, env=None):
+        return subprocess.CompletedProcess(
+            arguments,
+            0,
+            "NVIDIA GeForce RTX 3090\n",
+            "",
+        )
+
+    gpu_args = get_miner_gpu_arguments(
+        miner=miner,
+        config_file=PROJECT_ROOT / "configs/config.example.toml",
+        command_runner=command_runner,
+    )
     assert gpu_args == expect_args

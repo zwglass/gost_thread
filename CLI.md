@@ -12,13 +12,19 @@ The root `./gost-thread` file delegates to the same Python CLI.
 ## Configuration
 
 ```bash
-uv run gost-thread config validate
-uv run gost-thread config show
+sudo .venv/bin/gost-thread config validate
+sudo .venv/bin/gost-thread config show
 ```
 
 `config.toml` and `miners.toml` are the only user-maintained configuration
 inputs. Runtime file locations come from `PathLayout`; runtime endpoint fields
-cannot be configured in `config.toml`.
+cannot be configured in `config.toml`, and the CLI does not accept path
+overrides.
+
+```bash
+sudo .venv/bin/gost-thread install
+sudo .venv/bin/gost-thread start --pool pearlhash --miner wildrig
+```
 
 Profile business definitions are code-owned in
 `src/gost_thread/base_apis/baseapi_profiles.py`.
@@ -34,7 +40,7 @@ uv run gost-thread profiles list
 uv run gost-thread profiles show luckypool
 uv run gost-thread profiles validate
 uv run gost-thread profiles use luckypool --miner srbminer
-uv run gost-thread miners start --pool peryn --miner onezerominer
+uv run gost-thread start --pool peryn --miner onezerominer
 ```
 
 ## Miners
@@ -43,7 +49,7 @@ uv run gost-thread miners start --pool peryn --miner onezerominer
 uv run gost-thread miners status
 uv run gost-thread miners install --all
 uv run gost-thread miners install --all --update
-sudo uv run gost-thread miners install --all --install-service
+sudo .venv/bin/gost-thread install
 ```
 
 ## Direct Mode
@@ -75,7 +81,6 @@ The explicit compatibility command can still enroll one computer:
 
 ```bash
 uv run gost-thread gateway enroll \
-  --config-dir /etc/gost-thread \
   --code '<one-time-code>' \
   --name worker-a \
   --endpoint https://10.0.0.21:8765

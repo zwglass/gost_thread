@@ -77,13 +77,6 @@ from gost_thread.config import (
 GOST_SERVICES = (GOST_SERVER_SERVICE, GOST_CLIENT_SERVICE)
 
 
-def _absolute_path(value: str) -> Path:
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = Path.cwd() / path
-    return path.resolve(strict=False)
-
-
 def _positive_float(value: str) -> float:
     number = float(value)
     if number <= 0:
@@ -98,47 +91,23 @@ def _port(value: str) -> int:
     return port
 
 
-def _project_dir(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "project_dir", None)
-    if configured is not None:
-        return configured
-    environment = os.environ.get("GOST_THREAD_PROJECT_DIR")
-    if environment:
-        return _absolute_path(environment)
+def _layout(args: argparse.Namespace | None = None) -> PathLayout:
+    """Return the one process-wide path layout used by the CLI."""
 
-    candidates = [
-        Path.cwd(),
-        Path(__file__).resolve().parents[2],
-        *Path.cwd().resolve().parents,
-    ]
-    for candidate in candidates:
-        if (
-            (candidate / "configs").is_dir()
-            and (candidate / "systemd").is_dir()
-        ):
-            return candidate
-    return Path(__file__).resolve().parents[2]
+    del args
+    return PathLayout.current()
 
 
-def _runtime_config_dir(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "config_dir", None)
-    if configured is not None:
-        return configured
-    environment = os.environ.get("GOST_THREAD_CONFIG_DIR")
-    if environment:
-        return _absolute_path(environment)
-
-    project = _project_dir(args)
-    if (project / ".git").exists() and (project / "configs").is_dir():
-        return project / "configs"
-    return DEPLOYMENT_CONFIG_DIR
+def _project_dir(args: argparse.Namespace | None = None) -> Path:
+    return _layout(args).project_dir
 
 
-def _config_file(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "config_file", None)
-    if configured is not None:
-        return configured
-    return _runtime_config_dir(args) / "config.toml"
+def _runtime_config_dir(args: argparse.Namespace | None = None) -> Path:
+    return _layout(args).config_dir
+
+
+def _config_file(args: argparse.Namespace | None = None) -> Path:
+    return _layout(args).config_file
 
 
 def _copy_start_file(
@@ -175,59 +144,12 @@ def _copy_start_file(
     return source
 
 
-def _miners_catalog_file(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "miners_file", None)
-    if configured is not None:
-        return configured
-    return _runtime_config_dir(args) / "miners.toml"
+def _runtime_file(args: argparse.Namespace | None = None) -> Path:
+    return _layout(args).runtime_state_file
 
 
-def _path_layout(
-    args: argparse.Namespace,
-    *,
-    scope: str | None = None,
-) -> PathLayout:
-    values = os.environ.copy()
-    configured_dir = getattr(args, "config_dir", None)
-    if configured_dir is not None:
-        values["GOST_THREAD_CONFIG_DIR"] = str(configured_dir)
-    selected_scope = scope or getattr(args, "scope", None)
-    if selected_scope is not None:
-        values["GOST_THREAD_SCOPE"] = str(selected_scope)
-    return PathLayout.from_environment(environ=values)
-
-
-def _runtime_file(
-    args: argparse.Namespace,
-    *,
-    scope: str | None = None,
-) -> Path:
-    configured = getattr(args, "runtime_file", None)
-    if configured is not None:
-        return configured
-    return _path_layout(args, scope=scope).runtime_state_file
-
-
-def _miners_layout(args: argparse.Namespace) -> PathLayout:
-    layout = _path_layout(args)
-    configured_dir = getattr(args, "miners_dir", None)
-    if configured_dir is None:
-        return layout
-    return PathLayout(
-        scope=layout.scope,
-        config_dir=layout.config_dir,
-        data_dir=layout.data_dir,
-        cache_dir=layout.cache_dir,
-        state_dir=layout.state_dir,
-        log_dir=layout.log_dir,
-        runtime_dir=layout.runtime_dir,
-        miners_dir=configured_dir or layout.miners_dir,
-        config_file=layout.config_file,
-        miners_catalog_file=layout.miners_catalog_file,
-        gateway_db=layout.gateway_db,
-        node_auth_file=layout.node_auth_file,
-        runtime_state_file=layout.runtime_state_file,
-    )
+def _miners_layout(args: argparse.Namespace | None = None) -> PathLayout:
+    return _layout(args)
 
 
 def _timeout(
@@ -348,29 +270,11 @@ def _profile_result_data(result: Any) -> dict[str, Any]:
     }
 
 
-def _add_common_options(
-    parser: argparse.ArgumentParser,
-    *,
-    include_config_dir: bool = True,
-) -> None:
+def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--json",
         action="store_true",
         help="print a machine-readable JSON response",
-    )
-    if include_config_dir:
-        parser.add_argument(
-            "--config-dir",
-            type=_absolute_path,
-            help=(
-                "override the directory containing config.toml, "
-                "miners.toml, and runtime.toml"
-            ),
-        )
-    parser.add_argument(
-        "--project-dir",
-        type=_absolute_path,
-        help="override the project root containing configs/ and systemd/",
     )
     parser.add_argument(
         "--systemctl",
@@ -405,6 +309,49 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print a machine-readable JSON response",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+
+    install = commands.add_parser(
+        "install",
+        help="install all components using the automatic path layout",
+    )
+    _add_common_options(install)
+    _add_miner_selection(install)
+    install.add_argument(
+        "--role",
+        choices=tuple(role.value for role in GostRole),
+        default=GostRole.BOTH.value,
+    )
+    install.add_argument(
+        "--update",
+        action="store_true",
+        help="also update installed GitHub-managed miners",
+    )
+    install.add_argument(
+        "--no-systemd",
+        action="store_true",
+        help="install configuration and miners without systemd units",
+    )
+    install.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable live installation progress",
+    )
+    install.set_defaults(handler=_command_install)
+
+    start = commands.add_parser(
+        "start",
+        help="start the configured miner service",
+    )
+    _add_common_options(start)
+    _add_miner_start_options(start)
+    start.set_defaults(handler=_command_miners_start)
+
+    stop = commands.add_parser(
+        "stop",
+        help="stop and disable the miner service",
+    )
+    _add_common_options(stop)
+    stop.set_defaults(handler=_command_miners_stop)
 
     status = commands.add_parser(
         "status",
@@ -498,16 +445,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(miner_status)
     _add_miner_selection(miner_status)
-    miner_status.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-        help="override the miner installation root",
-    )
-    miner_status.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
     miner_status.set_defaults(handler=_command_miners_status)
 
     miner_install = miner_commands.add_parser(
@@ -517,16 +454,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(miner_install)
     _add_miner_selection(miner_install)
     miner_install.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-        help="override the miner installation root",
-    )
-    miner_install.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
-    miner_install.add_argument(
         "--update",
         action="store_true",
         help="also update installed GitHub-managed miners",
@@ -535,11 +462,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--install-service",
         action="store_true",
         help="install and enable the TOML-based pearl-miner.service",
-    )
-    miner_install.add_argument(
-        "--systemd-dir",
-        type=_absolute_path,
-        help="override the systemd unit directory",
     )
     miner_install.add_argument(
         "--no-progress",
@@ -555,16 +477,6 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(miner_update)
     _add_miner_selection(miner_update)
     miner_update.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-        help="override the miner installation root",
-    )
-    miner_update.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
-    miner_update.add_argument(
         "--no-progress",
         action="store_true",
         help="disable live installation progress",
@@ -576,24 +488,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="prepare the GOST client and start the miner",
     )
     _add_common_options(miner_start)
-    miner_start.add_argument("--pool", help="switch profile before starting")
-    miner_start.add_argument("--miner", help="compatible miner name")
-    miner_start.add_argument(
-        "--miner-arg",
-        action="append",
-        default=[],
-        help="literal extra miner argument; may be repeated",
-    )
-    miner_start.add_argument(
-        "--systemd-dir",
-        type=_absolute_path,
-        help="override the systemd unit directory for the node API",
-    )
-    miner_start.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
+    _add_miner_start_options(miner_start)
     miner_start.set_defaults(handler=_command_miners_start)
 
     miner_stop = miner_commands.add_parser(
@@ -623,16 +518,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=GostRole.BOTH.value,
     )
     services_install.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
-    services_install.add_argument(
-        "--systemd-dir",
-        type=_absolute_path,
-        help="override the systemd unit directory",
-    )
-    services_install.add_argument(
         "--no-systemd",
         action="store_true",
         help="install configuration only",
@@ -651,20 +536,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     _add_common_options(services_exec)
-    _add_config_file_options(services_exec)
     services_exec.add_argument(
         "target",
         choices=("gost-server", "gost-client", "pearl-miner"),
-    )
-    services_exec.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-        help="override the API-owned miner installation root",
-    )
-    services_exec.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
     )
     services_exec.set_defaults(handler=_command_services_exec)
 
@@ -673,7 +547,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     _add_common_options(services_wait)
-    _add_config_file_options(services_wait)
     services_wait.add_argument(
         "--attempts",
         type=int,
@@ -712,7 +585,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "serve",
         help="start the FastAPI/Uvicorn server",
     )
-    _add_common_options(api_serve, include_config_dir=False)
+    _add_common_options(api_serve)
     api_serve.add_argument(
         "--host",
         help="override the configured bind address",
@@ -721,21 +594,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--port",
         type=_port,
         help="override the configured bind port",
-    )
-    api_serve.add_argument(
-        "--systemd-dir",
-        type=_absolute_path,
-        help="override the systemd unit directory",
-    )
-    api_serve.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-        help="override the miner installation root",
-    )
-    api_serve.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
     )
     api_serve.add_argument(
         "--log-level",
@@ -776,21 +634,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print a machine-readable JSON response",
     )
     gateway_enroll.add_argument(
-        "--config-dir",
-        type=_absolute_path,
-        help="directory containing config.toml and node-auth.toml",
-    )
-    gateway_enroll.add_argument(
-        "--config-file",
-        type=_absolute_path,
-        help="configuration file containing [api.gateway].url",
-    )
-    gateway_enroll.add_argument(
-        "--scope",
-        choices=("user", "system"),
-        help="select platformdirs user or system paths",
-    )
-    gateway_enroll.add_argument(
         "--gateway",
         help="override [api.gateway].url",
     )
@@ -809,13 +652,6 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="HTTP API URL reachable by the gateway",
     )
-    gateway_enroll.add_argument(
-        "--auth-file",
-        "--credentials-file",
-        dest="node_auth_file",
-        type=_absolute_path,
-        help="override the PathLayout node-auth.toml path",
-    )
     gateway_enroll.set_defaults(handler=_command_gateway_enroll)
 
     config = commands.add_parser(
@@ -831,7 +667,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="validate TOML configuration without changing files",
     )
     _add_common_options(config_validate)
-    _add_config_file_options(config_validate)
     config_validate.set_defaults(handler=_command_config_validate)
 
     config_show = config_commands.add_parser(
@@ -839,7 +674,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="show configuration with sensitive values redacted",
     )
     _add_common_options(config_show)
-    _add_config_file_options(config_show)
     config_show.set_defaults(handler=_command_config_show)
 
     run = commands.add_parser(
@@ -852,21 +686,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="run one GOST client and miner in the foreground",
     )
     _add_common_options(run_direct)
-    _add_config_file_options(run_direct)
     run_direct.add_argument("--pool")
     run_direct.add_argument("--miner")
     run_direct.add_argument(
         "--miner-arg",
         action="append",
         default=[],
-    )
-    run_direct.add_argument(
-        "--miners-dir",
-        type=_absolute_path,
-    )
-    run_direct.add_argument(
-        "--scope",
-        choices=("user", "system"),
     )
     run_direct.add_argument(
         "--client-ready-attempts",
@@ -897,21 +722,14 @@ def _add_miner_selection(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_config_file_options(parser: argparse.ArgumentParser) -> None:
+def _add_miner_start_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--pool", help="switch profile before starting")
+    parser.add_argument("--miner", help="compatible miner name")
     parser.add_argument(
-        "--config-file",
-        type=_absolute_path,
-        help="override config.toml",
-    )
-    parser.add_argument(
-        "--miners-file",
-        type=_absolute_path,
-        help="override miners.toml",
-    )
-    parser.add_argument(
-        "--runtime-file",
-        type=_absolute_path,
-        help="override runtime.toml",
+        "--miner-arg",
+        action="append",
+        default=[],
+        help="literal extra miner argument; may be repeated",
     )
 
 
@@ -1165,6 +983,7 @@ def _run_miner_install(
     *,
     update: bool,
     install_service: bool = False,
+    emit: bool = True,
 ) -> int:
     selected = _selected_miners(args)
     layout = _miners_layout(args)
@@ -1189,17 +1008,22 @@ def _run_miner_install(
         if progress_printer is not None:
             print("Installing and enabling systemd service...", file=sys.stderr)
         service_data = installer.install_service(
-            systemd_dir=args.systemd_dir or Path("/etc/systemd/system"),
+            systemd_dir=layout.systemd_dir,
             systemctl_command=args.systemctl,
-            use_sudo=False if args.no_sudo else True,
+            use_sudo=(
+                False
+                if args.no_sudo
+                else layout.scope.value == "system"
+                and getattr(os, "geteuid", lambda: 1)() != 0
+            ),
             timeout=_timeout(args, 30.0),
         ).to_dict()
-    if _wants_json(args):
+    if emit and _wants_json(args):
         payload: Any = data
         if service_data is not None:
             payload = {"miners": data, "service": service_data}
         _print_json(payload)
-    else:
+    elif emit:
         print(
             _table(
                 ("MINER", "STATUS", "VERSION", "PATH"),
@@ -1233,30 +1057,63 @@ def _command_miners_install(args: argparse.Namespace) -> int:
     )
 
 
+def _command_install(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    service_result = install_gost(
+        role=args.role,
+        no_systemd=args.no_systemd,
+        config_dir=layout.config_dir,
+        project_dir=layout.project_dir,
+        template_dir=layout.config_template_dir,
+        systemd_dir=layout.systemd_dir,
+        systemd_template_dir=layout.systemd_template_dir,
+        systemctl_command=args.systemctl,
+        timeout=_timeout(args, 30.0),
+    )
+    miner_result = _run_miner_install(
+        args,
+        update=args.update,
+        install_service=not args.no_systemd,
+        emit=not _wants_json(args),
+    )
+    if miner_result != 0:
+        return miner_result
+    if _wants_json(args):
+        _print_json(
+            {
+                "services": service_result.to_dict(),
+                "miners": {
+                    "status": "installed",
+                    "directory": str(layout.miners_dir),
+                },
+            }
+        )
+    else:
+        print(f"Configuration: {layout.config_dir}")
+        print(f"Miners: {layout.miners_dir}")
+        for service in service_result.enabled_services:
+            print(f"Enabled: {service}")
+    return 0
+
+
 def _command_miners_update(args: argparse.Namespace) -> int:
     return _run_miner_install(args, update=True)
 
 
 def _command_miners_start(args: argparse.Namespace) -> int:
-    initial_layout = _path_layout(args, scope=args.scope)
-    project_dir = _project_dir(args)
-    config_file = initial_layout.config_file
+    layout = _layout(args)
+    config_file = layout.config_file
     _copy_start_file(
-        source_file=project_dir / "configs/config.toml",
+        source_file=layout.config_template_dir / "config.toml",
         destination_file=config_file,
         mode=CONFIG_FILE_MODE,
     )
     _copy_start_file(
-        source_file=project_dir / "configs/miners.toml",
-        destination_file=initial_layout.miners_catalog_file,
+        source_file=layout.config_template_dir / "miners.toml",
+        destination_file=layout.miners_catalog_file,
         mode=0o644,
     )
     config = load_app_config(config_file)
-    selected_scope = args.scope or config.api.scope
-    layout = PathLayout(
-        scope=selected_scope,
-        config_dir=config_file.parent,
-    )
     use_sudo = (
         False
         if args.no_sudo
@@ -1287,11 +1144,11 @@ def _command_miners_start(args: argparse.Namespace) -> int:
         )
         api_runtime = BaseApiNodeRuntime(
             config_dir=layout.config_dir,
-            project_dir=_project_dir(args),
+            project_dir=layout.project_dir,
             api_host=config.api.host,
             api_port=config.api.port,
-            scope=selected_scope,
-            systemd_dir=args.systemd_dir,
+            scope=layout.scope.value,
+            systemd_dir=layout.systemd_dir,
             systemctl_command=args.systemctl,
             use_sudo=use_sudo,
             timeout=_timeout(args, 30.0),
@@ -1334,13 +1191,15 @@ def _command_miners_stop(args: argparse.Namespace) -> int:
 
 
 def _command_services_install(args: argparse.Namespace) -> int:
-    layout = _path_layout(args)
+    layout = _layout(args)
     result = install_gost(
         role=args.role,
         no_systemd=args.no_systemd,
         config_dir=layout.config_dir,
-        project_dir=_project_dir(args),
-        systemd_dir=args.systemd_dir,
+        project_dir=layout.project_dir,
+        template_dir=layout.config_template_dir,
+        systemd_dir=layout.systemd_dir,
+        systemd_template_dir=layout.systemd_template_dir,
         systemctl_command=args.systemctl,
         timeout=_timeout(args, 30.0),
     )
@@ -1400,6 +1259,7 @@ def _command_services_exec(args: argparse.Namespace) -> int:
         gost_bin = BaseApiInstallGost(
             config_dir=_runtime_config_dir(args),
             project_dir=_project_dir(args),
+            template_dir=_layout(args).config_template_dir,
             environ=os.environ,
             require_root=False,
         ).get_gost_bin_path()
@@ -1425,6 +1285,7 @@ def _command_services_exec(args: argparse.Namespace) -> int:
         gost_bin = BaseApiInstallGost(
             config_dir=_runtime_config_dir(args),
             project_dir=_project_dir(args),
+            template_dir=_layout(args).config_template_dir,
             environ=os.environ,
             require_root=False,
         ).get_gost_bin_path()
@@ -1479,7 +1340,7 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     from gost_thread.http_api import APISettings, create_app
     from gost_thread.http_api.settings import APIRole
 
-    path_layout = PathLayout.from_environment(scope=args.scope)
+    path_layout = _layout(args)
     config_file = path_layout.config_file
     config = load_app_config(config_file)
     if config.api.role == "gateway" and not config.api.gateway.enrollment_code.strip():
@@ -1501,13 +1362,14 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         api_config,
         node_auth=node_auth,
         config_dir=path_layout.config_dir,
-        project_dir=args.project_dir,
-        systemd_dir=args.systemd_dir,
-        miners_dir=args.miners_dir,
+        project_dir=path_layout.project_dir,
+        systemd_dir=path_layout.systemd_dir,
+        miners_dir=path_layout.miners_dir,
         scope=path_layout.scope,
         systemctl_command=args.systemctl,
         use_sudo=False if args.no_sudo else None,
         timeout=args.timeout,
+        layout=path_layout,
     )
     host = args.host or api_config.host
     port = args.port or api_config.port
@@ -1548,11 +1410,9 @@ def _command_api_serve(args: argparse.Namespace) -> int:
 def _command_gateway_enroll(args: argparse.Namespace) -> int:
     import httpx
 
-    config_file = _config_file(args)
+    layout = _layout(args)
+    config_file = layout.config_file
     config = load_app_config(config_file) if config_file.is_file() else None
-    config_dir = args.config_dir or config_file.parent
-    scope = args.scope or (config.api.scope if config is not None else "user")
-    layout = PathLayout(scope=scope, config_dir=config_dir)
     gateway_url = (
         args.gateway
         or (config.api.gateway.url if config is not None else "")
@@ -1567,7 +1427,7 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
     if "\n" in gateway_url or "\r" in gateway_url:
         raise ValueError("gateway URL must not contain a newline")
     endpoint = args.endpoint.strip().rstrip("/")
-    node_auth_file = args.node_auth_file or layout.node_auth_file
+    node_auth_file = layout.node_auth_file
     try:
         response = httpx.post(
             f"{gateway_url}/api/v1/gateway/enroll",
@@ -1632,15 +1492,14 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
 
 
 def _command_config_validate(args: argparse.Namespace) -> int:
-    config_file = _config_file(args)
+    layout = _layout(args)
+    config_file = layout.config_file
     config = load_app_config(config_file)
-    catalog = load_miner_catalog(_miners_catalog_file(args))
+    catalog = load_miner_catalog(layout.miners_catalog_file)
     validate_app_against_catalog(config, catalog)
     validate_profile_names(dict(config.profiles))
-    loaded = [str(config_file), str(_miners_catalog_file(args))]
-    node_auth_path = PathLayout(
-        config_dir=config_file.parent,
-    ).node_auth_file
+    loaded = [str(config_file), str(layout.miners_catalog_file)]
+    node_auth_path = layout.node_auth_file
     if node_auth_path.is_file():
         load_node_auth(node_auth_path)
         loaded.append(str(node_auth_path))
@@ -1648,7 +1507,7 @@ def _command_config_validate(args: argparse.Namespace) -> int:
         raise ConfigError(
             f"node role requires node credentials at {node_auth_path}"
         )
-    runtime_path = _runtime_file(args)
+    runtime_path = layout.runtime_state_file
     if runtime_path.is_file():
         load_runtime_state(runtime_path)
         loaded.append(str(runtime_path))
@@ -1668,7 +1527,7 @@ def _command_config_validate(args: argparse.Namespace) -> int:
 
 
 def _command_config_show(args: argparse.Namespace) -> int:
-    config = load_app_config(_config_file(args))
+    config = load_app_config(_layout(args).config_file)
     data = redact_document(config.document)
     if _wants_json(args):
         _print_json(data)
@@ -1678,13 +1537,14 @@ def _command_config_show(args: argparse.Namespace) -> int:
 
 
 def _command_run_direct(args: argparse.Namespace) -> int:
+    layout = _layout(args)
     result = BaseApiRunDirect(
-        config_dir=_runtime_config_dir(args),
-        config_file=_config_file(args),
-        miners_catalog_file=_miners_catalog_file(args),
-        runtime_file=_runtime_file(args),
-        layout=_miners_layout(args),
-        project_dir=_project_dir(args),
+        config_dir=layout.config_dir,
+        config_file=layout.config_file,
+        miners_catalog_file=layout.miners_catalog_file,
+        runtime_file=layout.runtime_state_file,
+        layout=layout,
+        project_dir=layout.project_dir,
         environ=os.environ,
     ).run(
         pool=args.pool,
