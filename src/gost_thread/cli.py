@@ -1157,7 +1157,7 @@ def _run_miner_install(
         if progress_printer is not None:
             print("Installing and enabling systemd service...", file=sys.stderr)
         service_data = installer.install_service(
-            config_dir=_runtime_config_dir(args),
+            config_dir=_deployment_config_dir(args),
             systemd_dir=args.systemd_dir or Path("/etc/systemd/system"),
             systemctl_command=args.systemctl,
             use_sudo=False if args.no_sudo else True,

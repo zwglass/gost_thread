@@ -247,6 +247,51 @@ class CliTests(unittest.TestCase):
             installer_class.call_args.kwargs["progress_callback"]
         )
 
+    def test_miners_install_service_uses_deployment_config_dir(self) -> None:
+        result = MinerInstallResult(
+            miner_id="alpha-miner",
+            status=MinerInstallStatus.UNCHANGED,
+            path=self.root / "miners/alpha-miner/alpha-miner",
+        )
+        deployment_config_dir = self.root / "deployment-config"
+        systemd_dir = self.root / "systemd"
+        installer = mock.Mock()
+        installer.miner_ids = ("alpha-miner",)
+        installer.install_miners.return_value = (result,)
+        installer.install_service.return_value.to_dict.return_value = {
+            "unit_file": str(systemd_dir / "pearl-miner.service"),
+        }
+
+        with (
+            mock.patch(
+                "gost_thread.cli.BaseApiInstallMiners",
+                return_value=installer,
+            ),
+            mock.patch(
+                "gost_thread.cli._deployment_config_dir",
+                return_value=deployment_config_dir,
+            ),
+        ):
+            code, _stdout, _stderr = run_cli(
+                "miners",
+                "install",
+                "alpha-miner",
+                "--install-service",
+                "--systemd-dir",
+                str(systemd_dir),
+                "--project-dir",
+                str(PROJECT_ROOT),
+            )
+
+        self.assertEqual(code, 0)
+        installer.install_service.assert_called_once_with(
+            config_dir=deployment_config_dir,
+            systemd_dir=systemd_dir.resolve(),
+            systemctl_command=None,
+            use_sudo=True,
+            timeout=30.0,
+        )
+
     def test_profile_use_json_does_not_expose_miner_arguments(self) -> None:
         result = ProfileSwitchResult(
             pool="luckypool",
