@@ -273,6 +273,11 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
             miner="onezerominer",
         )
 
+        self.assertEqual(result.miner_args[:2], ("--algo", "pearlhash"))
+        self.assertEqual(result.miner_args.count("--cclk"), 1)
+        self.assertEqual(result.miner_args.count("--coff"), 1)
+        self.assertEqual(result.miner_args.count("--mclk"), 1)
+        self.assertNotIn("--vcore-target", result.miner_args)
         self.assertEqual(
             result.miner_args[-6:],
             (
