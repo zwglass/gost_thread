@@ -144,6 +144,20 @@ def _copy_start_file(
     return source
 
 
+def _copy_project_config_files(layout: PathLayout) -> None:
+    """Overwrite runtime TOML files from the project configuration directory."""
+
+    for name, destination_file, mode in (
+        ("config.toml", layout.config_file, CONFIG_FILE_MODE),
+        ("miners.toml", layout.miners_catalog_file, 0o644),
+    ):
+        _copy_start_file(
+            source_file=layout.config_template_dir / name,
+            destination_file=destination_file,
+            mode=mode,
+        )
+
+
 def _runtime_file(args: argparse.Namespace | None = None) -> Path:
     return _layout(args).runtime_state_file
 
@@ -987,6 +1001,7 @@ def _run_miner_install(
 ) -> int:
     selected = _selected_miners(args)
     layout = _miners_layout(args)
+    _copy_project_config_files(layout)
     progress_printer: _MinerProgressPrinter | None = None
     progress_callback = None
     if not _wants_json(args) and not getattr(args, "no_progress", False):
@@ -1102,17 +1117,8 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 def _command_miners_start(args: argparse.Namespace) -> int:
     layout = _layout(args)
+    _copy_project_config_files(layout)
     config_file = layout.config_file
-    _copy_start_file(
-        source_file=layout.config_template_dir / "config.toml",
-        destination_file=config_file,
-        mode=CONFIG_FILE_MODE,
-    )
-    _copy_start_file(
-        source_file=layout.config_template_dir / "miners.toml",
-        destination_file=layout.miners_catalog_file,
-        mode=0o644,
-    )
     config = load_app_config(config_file)
     use_sudo = (
         False

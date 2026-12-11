@@ -262,6 +262,86 @@ class CliTests(unittest.TestCase):
             installer_class.call_args.kwargs["progress_callback"]
         )
 
+    def test_miners_install_copies_project_configs_before_loading_catalog(
+        self,
+    ) -> None:
+        project_dir = self.root / "project"
+        config_source = project_dir / "configs/config.toml"
+        config_source.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            config_source,
+        )
+        config_source.write_text(
+            config_source.read_text(encoding="utf-8") + "\n# project source\n",
+            encoding="utf-8",
+        )
+
+        miners_source = project_dir / "configs/miners.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            miners_source,
+        )
+        miners_source.write_text(
+            miners_source.read_text(encoding="utf-8") + "\n# project source\n",
+            encoding="utf-8",
+        )
+
+        config_destination = self.config_dir / "config.toml"
+        miners_destination = self.config_dir / "miners.toml"
+        self.assertNotEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+        self.assertNotEqual(
+            miners_destination.read_bytes(),
+            miners_source.read_bytes(),
+        )
+
+        result = MinerInstallResult(
+            miner_id="wildrig",
+            status=MinerInstallStatus.UNCHANGED,
+            path=self.root / "miners/wildrig/wildrig-ng",
+        )
+        installer = mock.Mock()
+        installer.install_miners.return_value = (result,)
+
+        def create_installer(**_kwargs: object) -> mock.Mock:
+            self.assertEqual(
+                config_destination.read_bytes(),
+                config_source.read_bytes(),
+            )
+            self.assertEqual(
+                miners_destination.read_bytes(),
+                miners_source.read_bytes(),
+            )
+            self.assertEqual(config_destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(miners_destination.stat().st_mode & 0o777, 0o644)
+            return installer
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiInstallMiners",
+                side_effect=create_installer,
+            ),
+        ):
+            code, _stdout, stderr = run_cli(
+                "miners",
+                "install",
+                "wildrig",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        installer.install_miners.assert_called_once_with(
+            ("wildrig",),
+            update=False,
+        )
+
     def test_miners_install_service_uses_path_layout_config_dir(self) -> None:
         result = MinerInstallResult(
             miner_id="alpha-miner",

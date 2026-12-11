@@ -36,9 +36,10 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 
 `config show` 默认遮蔽密码、钱包、relay 地址和敏感矿工参数。
 
-`miners start` 会检查项目的 `configs/config.toml` 和 `configs/miners.toml`。
-对应源文件存在时，命令会先将它们强制复制到 `PathLayout.config_file` 和
-`PathLayout.miners_catalog_file`，再使用目标目录启动；已有目标内容会被覆盖。
+`miners install`、`miners update` 和 `miners start` 都会检查项目的
+`configs/config.toml` 和 `configs/miners.toml`。对应源文件存在时，命令会先将
+它们强制复制到 `PathLayout.config_file` 和
+`PathLayout.miners_catalog_file`，再读取配置；已有目标内容会被覆盖。
 `config.toml` 的复制权限为 `0600`，`miners.toml` 的复制权限为 `0644`。
 对应源文件不存在时不会执行复制。
 
@@ -202,6 +203,9 @@ uv run gost-thread miners status srbminer wildrig
 安装缺失矿工：
 
 ```bash
+# 安装 pearl-miner.service systemctl 执行文件
+uv run gost-thread miners install --install-service 
+
 # 安装全部缺失矿工
 uv run gost-thread miners install
 
