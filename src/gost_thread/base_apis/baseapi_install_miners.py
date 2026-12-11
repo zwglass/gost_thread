@@ -31,8 +31,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from gost_thread.base_utils.request_signature import sign_request
 from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.base_utils.request_signature import sign_request
 from gost_thread.config import ConfigError, load_miner_catalog
 
 DEFAULT_GITHUB_API_BASE: Final = "https://api.github.com"

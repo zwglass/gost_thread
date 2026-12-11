@@ -61,7 +61,7 @@ from gost_thread.base_apis.baseapi_switch_profile import (
     ProfileSummary,
     ProfileValidationResult,
 )
-from gost_thread.base_utils.config_store import ConfigStore
+from gost_thread.base_utils.config_store import CONFIG_FILE_MODE, ConfigStore
 from gost_thread.base_utils.paths import PathLayout, deployment_config_dir
 from gost_thread.config import (
     ConfigError,
@@ -146,6 +146,39 @@ def _config_file(args: argparse.Namespace) -> Path:
     if configured is not None:
         return configured
     return _runtime_config_dir(args) / "config.toml"
+
+
+def _copy_start_config(
+    *,
+    config_file: Path,
+    project_dir: Path,
+) -> Path | None:
+    """Replace the start configuration when the project source exists."""
+
+    source = project_dir / "configs/config.toml"
+    if not source.is_file():
+        return None
+
+    destination = Path(config_file)
+    if source.resolve() == destination.resolve():
+        return source
+
+    temporary = destination.with_name(
+        f".{destination.name}.{os.getpid()}.tmp"
+    )
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary.write_bytes(source.read_bytes())
+        temporary.chmod(CONFIG_FILE_MODE)
+        os.replace(temporary, destination)
+    except OSError as exc:
+        raise ConfigError(
+            f"Unable to copy configuration file {source} "
+            f"to {destination}: {exc}"
+        ) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    return source
 
 
 def _miners_catalog_file(args: argparse.Namespace) -> Path:
@@ -1203,10 +1236,18 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 
 def _command_miners_start(args: argparse.Namespace) -> int:
-    config_dir = _deployment_config_dir(args)
-    config = load_app_config(config_dir / "config.toml")
+    initial_layout = _path_layout(args, scope=args.scope)
+    config_file = initial_layout.config_file
+    _copy_start_config(
+        config_file=config_file,
+        project_dir=_project_dir(args),
+    )
+    config = load_app_config(config_file)
     selected_scope = args.scope or config.api.scope
-    layout = PathLayout(scope=selected_scope, config_dir=config_dir)
+    layout = PathLayout(
+        scope=selected_scope,
+        config_dir=config_file.parent,
+    )
     use_sudo = (
         False
         if args.no_sudo
@@ -1232,11 +1273,11 @@ def _command_miners_start(args: argparse.Namespace) -> int:
     if config.api.role == "node":
         node_enroller = lambda: ensure_node_enrollment(
             config,
-            config_dir=config_dir,
+            config_dir=layout.config_dir,
             backup_dir=layout.backups_dir,
         )
         api_runtime = BaseApiNodeRuntime(
-            config_dir=config_dir,
+            config_dir=layout.config_dir,
             project_dir=_project_dir(args),
             api_host=config.api.host,
             api_port=config.api.port,

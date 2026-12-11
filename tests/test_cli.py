@@ -692,10 +692,10 @@ class CliTests(unittest.TestCase):
         )
 
         with (
-            mock.patch(
-                "gost_thread.cli.deployment_config_dir",
-                return_value=self.config_dir,
-            ) as resolve_config_dir,
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_CONFIG_DIR": str(self.config_dir)},
+            ),
             mock.patch("gost_thread.cli.BaseApiStartMiners") as start_class,
         ):
             start_class.return_value.start_miner.return_value = result
@@ -712,14 +712,56 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        resolve_config_dir.assert_called_once_with(
-            None,
-            environ=os.environ,
-        )
         self.assertEqual(
             start_class.call_args.kwargs["runtime_file"],
             self.config_dir.resolve() / "runtime.toml",
         )
+        self.assertEqual(
+            start_class.call_args.kwargs["config_dir"],
+            self.config_dir.resolve(),
+        )
+
+    def test_miners_start_overwrites_path_layout_config_from_project(
+        self,
+    ) -> None:
+        project_dir = self.root / "project"
+        source = project_dir / "configs/config.toml"
+        source.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            source,
+        )
+        document = tomllib.loads(source.read_text(encoding="utf-8"))
+        document["gost"]["client"]["server"] = "project.example.com:8443"
+        source.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        destination = self.config_dir / "config.toml"
+        self.assertNotEqual(destination.read_bytes(), source.read_bytes())
+        result = mock.Mock(
+            succeeded=True,
+            message="Started pearl-miner.service",
+            error=None,
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_CONFIG_DIR": str(self.config_dir)},
+            ),
+            mock.patch("gost_thread.cli.BaseApiStartMiners") as start_class,
+        ):
+            start_class.return_value.start_miner.return_value = result
+            code, _stdout, stderr = run_cli(
+                "miners",
+                "start",
+                "--project-dir",
+                str(project_dir),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
         self.assertEqual(
             start_class.call_args.kwargs["config_dir"],
             self.config_dir.resolve(),

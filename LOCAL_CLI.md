@@ -39,6 +39,10 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 
 `config show` 默认遮蔽密码、钱包、relay 地址和敏感矿工参数。
 
+`miners start` 会检查项目的 `configs/config.toml`。该文件存在时，命令会先将它
+强制复制到 `PathLayout.config_file`，再读取合并后的目标配置；目标文件的已有
+内容会被覆盖，复制后的权限为 `0600`。源文件不存在时不会执行复制。
+
 `config.toml`、`miners.toml` 和 `runtime.toml` 不接受 `bin`、`binary`、
 `workdir`、`ld_library_path` 或 `miners_dir`。GOST 路径由
 `BaseApiInstallGost` 解析，矿工路径和工作目录由
