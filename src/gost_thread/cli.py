@@ -148,18 +148,19 @@ def _config_file(args: argparse.Namespace) -> Path:
     return _runtime_config_dir(args) / "config.toml"
 
 
-def _copy_start_config(
+def _copy_start_file(
     *,
-    config_file: Path,
-    project_dir: Path,
+    source_file: Path,
+    destination_file: Path,
+    mode: int,
 ) -> Path | None:
-    """Replace the start configuration when the project source exists."""
+    """Replace a start configuration file when its source exists."""
 
-    source = project_dir / "configs/config.toml"
+    source = source_file
     if not source.is_file():
         return None
 
-    destination = Path(config_file)
+    destination = Path(destination_file)
     if source.resolve() == destination.resolve():
         return source
 
@@ -169,7 +170,7 @@ def _copy_start_config(
     try:
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary.write_bytes(source.read_bytes())
-        temporary.chmod(CONFIG_FILE_MODE)
+        temporary.chmod(mode)
         os.replace(temporary, destination)
     except OSError as exc:
         raise ConfigError(
@@ -1237,10 +1238,17 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 def _command_miners_start(args: argparse.Namespace) -> int:
     initial_layout = _path_layout(args, scope=args.scope)
+    project_dir = _project_dir(args)
     config_file = initial_layout.config_file
-    _copy_start_config(
-        config_file=config_file,
-        project_dir=_project_dir(args),
+    _copy_start_file(
+        source_file=project_dir / "configs/config.toml",
+        destination_file=config_file,
+        mode=CONFIG_FILE_MODE,
+    )
+    _copy_start_file(
+        source_file=project_dir / "configs/miners.toml",
+        destination_file=initial_layout.miners_catalog_file,
+        mode=0o644,
     )
     config = load_app_config(config_file)
     selected_scope = args.scope or config.api.scope

@@ -725,18 +725,36 @@ class CliTests(unittest.TestCase):
         self,
     ) -> None:
         project_dir = self.root / "project"
-        source = project_dir / "configs/config.toml"
-        source.parent.mkdir(parents=True)
+        config_source = project_dir / "configs/config.toml"
+        config_source.parent.mkdir(parents=True)
         shutil.copyfile(
             PROJECT_ROOT / "configs/config.example.toml",
-            source,
+            config_source,
         )
-        document = tomllib.loads(source.read_text(encoding="utf-8"))
+        document = tomllib.loads(config_source.read_text(encoding="utf-8"))
         document["gost"]["client"]["server"] = "project.example.com:8443"
-        source.write_text(tomli_w.dumps(document), encoding="utf-8")
+        config_source.write_text(tomli_w.dumps(document), encoding="utf-8")
 
-        destination = self.config_dir / "config.toml"
-        self.assertNotEqual(destination.read_bytes(), source.read_bytes())
+        miners_source = project_dir / "configs/miners.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            miners_source,
+        )
+        miners_source.write_text(
+            miners_source.read_text(encoding="utf-8") + "\n# project source\n",
+            encoding="utf-8",
+        )
+
+        config_destination = self.config_dir / "config.toml"
+        miners_destination = self.config_dir / "miners.toml"
+        self.assertNotEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+        self.assertNotEqual(
+            miners_destination.read_bytes(),
+            miners_source.read_bytes(),
+        )
         result = mock.Mock(
             succeeded=True,
             message="Started pearl-miner.service",
@@ -760,8 +778,22 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
-        self.assertEqual(destination.read_bytes(), source.read_bytes())
-        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+        self.assertEqual(
+            miners_destination.read_bytes(),
+            miners_source.read_bytes(),
+        )
+        self.assertEqual(
+            config_destination.stat().st_mode & 0o777,
+            0o600,
+        )
+        self.assertEqual(
+            miners_destination.stat().st_mode & 0o777,
+            0o644,
+        )
         self.assertEqual(
             start_class.call_args.kwargs["config_dir"],
             self.config_dir.resolve(),
