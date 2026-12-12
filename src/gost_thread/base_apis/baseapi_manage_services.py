@@ -13,7 +13,7 @@ from enum import StrEnum
 from typing import Any
 
 from gost_thread.base_apis.baseapi_service_control import (
-    DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     BaseApiMinerServiceControl,
     CommandResult,
     CommandRunner,
@@ -80,6 +80,14 @@ class ServiceActionResult:
 class BaseApiManageServices(BaseApiMinerServiceControl):
     """Manage a systemd unit while preserving the project privilege policy."""
 
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(timeout=timeout, **kwargs)
+
     def manage(
         self,
         service_name: str,
@@ -137,7 +145,7 @@ def manage_service(
     *,
     systemctl_command: str | Sequence[str] | None = None,
     use_sudo: bool | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     command_runner: CommandRunner | None = None,
     status_provider: ServiceStatusProvider | None = None,
 ) -> ServiceActionResult:

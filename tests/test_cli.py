@@ -602,6 +602,10 @@ class CliTests(unittest.TestCase):
             [call.args[0] for call in manage.call_args_list],
             ["gost-server.service", "gost-client.service"],
         )
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in manage.call_args_list],
+            [60.0, 60.0],
+        )
 
     def test_config_validate_and_redacted_show(self) -> None:
         code, stdout, _stderr = run_cli(
@@ -999,6 +1003,7 @@ class CliTests(unittest.TestCase):
             start_class.call_args.kwargs["config_dir"],
             self.config_dir.resolve(),
         )
+        self.assertEqual(start_class.call_args.kwargs["timeout"], 60.0)
         syncer = start_class.call_args.kwargs["configuration_syncer"]
         self.assertIsNotNone(syncer)
         with mock.patch(
@@ -1034,7 +1039,7 @@ class CliTests(unittest.TestCase):
         with mock.patch(
             "gost_thread.cli.stop_miner",
             return_value=stop_result,
-        ):
+        ) as stop:
             stop_code, stop_stdout, stop_stderr = run_cli("stop")
 
         self.assertEqual(start_code, 0)
@@ -1043,6 +1048,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stop_code, 0)
         self.assertEqual(stop_stdout, "Stopped pearl-miner.service\n")
         self.assertEqual(stop_stderr, "")
+        self.assertEqual(stop.call_args.kwargs["timeout"], 60.0)
 
     def test_miners_start_overwrites_path_layout_config_from_project(
         self,

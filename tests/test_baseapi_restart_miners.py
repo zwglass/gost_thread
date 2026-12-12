@@ -58,6 +58,7 @@ class BaseApiRestartMinersTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.commands: list[tuple[str, ...]] = []
+        self.command_timeouts: list[float] = []
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -72,6 +73,7 @@ class BaseApiRestartMinersTests(unittest.TestCase):
         self.assertGreater(timeout, 0)
         argv = tuple(arguments)
         self.commands.append(argv)
+        self.command_timeouts.append(timeout)
         if argv[-2:] == ("restart", MINER_SERVICE) and hasattr(
             self,
             "restart_returncode",
@@ -150,6 +152,7 @@ class BaseApiRestartMinersTests(unittest.TestCase):
             ("systemctl", "enable", MINER_SERVICE),
             self.commands,
         )
+        self.assertEqual(self.command_timeouts, [60.0, 60.0, 60.0])
 
     def test_restarts_inactive_client_before_miner(self) -> None:
         result = self.api(client_states=[False, True]).restart_miner()

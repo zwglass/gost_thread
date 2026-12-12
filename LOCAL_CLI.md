@@ -23,6 +23,41 @@ uv run python -m gost_thread --help
 --no-sudo              系统服务操作不自动添加 sudo
 ```
 
+`start`、`stop` 和 `services start|stop|restart` 会修改 systemd 状态，默认
+单条命令超时为 60 秒，给首次 sudo/polkit 认证和 `daemon-reload` 留出时间。
+纯状态查询仍使用较短的 5 秒超时，避免 systemd 异常时长时间阻塞。需要覆盖时
+可继续传入 `--timeout SECONDS`。
+
+`miners start` 会先查询 `pearl-miner.service` 的 `UnitFileState`，只有服务
+尚未启用时才执行 `systemctl enable`，已经 enabled 的服务不会在每次启动时
+重复触发 unit-file 管理认证。
+
+无人值守场景不能依赖交互式密码输入。应只授权实际需要的 systemd 动作，而
+不是开放全局免密 sudo。例如在 `/etc/sudoers.d/gost-thread` 中为指定用户
+授权（用户名、`systemctl` 路径和服务集合按实际部署调整）：
+
+```sudoers
+Cmnd_Alias GOST_THREAD_SYSTEMCTL = \
+    /usr/bin/systemctl start gost-server.service, \
+    /usr/bin/systemctl stop gost-server.service, \
+    /usr/bin/systemctl restart gost-server.service, \
+    /usr/bin/systemctl start gost-client.service, \
+    /usr/bin/systemctl stop gost-client.service, \
+    /usr/bin/systemctl restart gost-client.service, \
+    /usr/bin/systemctl enable pearl-miner.service, \
+    /usr/bin/systemctl disable pearl-miner.service, \
+    /usr/bin/systemctl start pearl-miner.service, \
+    /usr/bin/systemctl stop pearl-miner.service, \
+    /usr/bin/systemctl restart pearl-miner.service
+
+zw ALL=(root) NOPASSWD: GOST_THREAD_SYSTEMCTL
+```
+
+编辑后使用 `visudo -cf /etc/sudoers.d/gost-thread` 校验。若启用了用户配置到
+系统部署目录的自动同步，还需要单独授权对应的 `install` 命令；也可以直接在
+系统部署模式下运行 CLI，避免用户/系统配置跨目录同步。使用 polkit 而非 sudo
+的部署应在 polkit 规则中按 unit 和 action 做同等范围的限制。
+
 ## 配置要求
 
 Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由

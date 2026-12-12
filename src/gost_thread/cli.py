@@ -45,6 +45,7 @@ from gost_thread.base_apis.baseapi_run_direct import (
     DirectRunError,
 )
 from gost_thread.base_apis.baseapi_service_control import (
+    DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     MinerServiceControlError,
 )
 from gost_thread.base_apis.baseapi_start_miners import BaseApiStartMiners
@@ -1299,7 +1300,7 @@ def _command_miners_start(args: argparse.Namespace) -> int:
             layout,
             timeout=_timeout(args, 30.0),
         ),
-        timeout=_timeout(args, 5.0),
+        timeout=_timeout(args, DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS),
     ).start_miner(
         pool=args.pool,
         miner=args.miner,
@@ -1318,7 +1319,7 @@ def _command_miners_stop(args: argparse.Namespace) -> int:
     result = stop_miner(
         systemctl_command=args.systemctl,
         use_sudo=False if args.no_sudo else None,
-        timeout=_timeout(args, 5.0),
+        timeout=_timeout(args, DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS),
     )
     if _wants_json(args):
         _print_json(result.to_dict())
@@ -1381,7 +1382,10 @@ def _command_services_action(args: argparse.Namespace) -> int:
             args.action,
             systemctl_command=args.systemctl,
             use_sudo=False if args.no_sudo else None,
-            timeout=_timeout(args, 5.0),
+            timeout=_timeout(
+                args,
+                DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
+            ),
         )
         for service in services
     ]

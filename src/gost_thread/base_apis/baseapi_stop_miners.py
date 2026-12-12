@@ -13,7 +13,7 @@ from enum import StrEnum
 from typing import Any
 
 from gost_thread.base_apis.baseapi_service_control import (
-    DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     BaseApiMinerServiceControl,
     CommandResult,
     CommandRunner,
@@ -63,6 +63,14 @@ class MinerStopResult:
 
 class BaseApiStopMiners(BaseApiMinerServiceControl):
     """Stop and disable the configured Pearl miner service."""
+
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(timeout=timeout, **kwargs)
 
     def stop_miner(self) -> MinerStopResult:
         """Stop the miner and disable it from starting on boot."""
@@ -143,7 +151,7 @@ def stop_miner(
     *,
     systemctl_command: str | Sequence[str] | None = None,
     use_sudo: bool | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     command_runner: CommandRunner | None = None,
     status_provider: ServiceStatusProvider | None = None,
 ) -> MinerStopResult:
@@ -162,7 +170,7 @@ def stop_miners(
     *,
     systemctl_command: str | Sequence[str] | None = None,
     use_sudo: bool | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     command_runner: CommandRunner | None = None,
     status_provider: ServiceStatusProvider | None = None,
 ) -> tuple[MinerStopResult, ...]:

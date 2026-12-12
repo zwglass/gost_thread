@@ -32,6 +32,7 @@ def service_status(
 class BaseApiStopMinersTests(unittest.TestCase):
     def setUp(self) -> None:
         self.commands: list[tuple[str, ...]] = []
+        self.command_timeouts: list[float] = []
 
     def runner(
         self,
@@ -43,6 +44,7 @@ class BaseApiStopMinersTests(unittest.TestCase):
         self.assertGreater(timeout, 0)
         argv = tuple(arguments)
         self.commands.append(argv)
+        self.command_timeouts.append(timeout)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def test_stops_and_disables_installed_miner(self) -> None:
@@ -65,6 +67,7 @@ class BaseApiStopMinersTests(unittest.TestCase):
                 ("systemctl", "disable", MINER_SERVICE),
             ],
         )
+        self.assertEqual(self.command_timeouts, [60.0, 60.0, 60.0])
         json.dumps(result.to_dict())
 
     def test_missing_service_is_reported_without_commands(self) -> None:

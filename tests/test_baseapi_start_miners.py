@@ -60,6 +60,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.commands: list[tuple[str, ...]] = []
+        self.command_timeouts: list[float] = []
         self.command_environments: list[dict[str, str] | None] = []
 
     def tearDown(self) -> None:
@@ -75,6 +76,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
         self.assertGreater(timeout, 0)
         argv = tuple(arguments)
         self.commands.append(argv)
+        self.command_timeouts.append(timeout)
         self.command_environments.append(None if env is None else dict(env))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -83,6 +85,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
         *,
         client_active: bool = True,
         miner_active: bool = True,
+        miner_enabled: bool = True,
         states: list[bool] | None = None,
     ) -> Any:
         client_states = iter(states or [])
@@ -97,7 +100,7 @@ class BaseApiStartMinersTests(unittest.TestCase):
             return service_status(
                 name,
                 active=miner_active,
-                enabled=True,
+                enabled=miner_enabled,
             )
 
         return provider
@@ -116,6 +119,30 @@ class BaseApiStartMinersTests(unittest.TestCase):
         self.assertEqual(result.status, MinerStartStatus.STARTED)
         self.assertTrue(result.succeeded)
         self.assertFalse(result.client_restarted)
+        self.assertEqual(
+            self.commands,
+            [
+                ("systemctl", "cat", GOST_CLIENT_SERVICE),
+                ("systemctl", "cat", MINER_SERVICE),
+                ("systemctl", "start", MINER_SERVICE),
+            ],
+        )
+        self.assertEqual(self.command_timeouts, [60.0, 60.0, 60.0])
+
+    def test_enables_disabled_miner_before_start(self) -> None:
+        api = BaseApiStartMiners(
+            use_sudo=False,
+            runtime_file=self.runtime_file,
+            command_runner=self.command_runner,
+            status_provider=self.status_provider_factory(
+                miner_enabled=False,
+            ),
+            tcp_probe=lambda _host, _port: True,
+        )
+
+        result = api.start_miner()
+
+        self.assertTrue(result.succeeded)
         self.assertEqual(
             self.commands,
             [
@@ -149,7 +176,6 @@ class BaseApiStartMinersTests(unittest.TestCase):
                 ("systemctl", "start", GOST_CLIENT_SERVICE),
                 ("systemctl", "cat", GOST_CLIENT_SERVICE),
                 ("systemctl", "cat", MINER_SERVICE),
-                ("systemctl", "enable", MINER_SERVICE),
                 ("systemctl", "start", MINER_SERVICE),
             ],
         )

@@ -29,6 +29,7 @@ from gost_thread.base_utils.paths import PathLayout
 from gost_thread.config import ConfigError, load_runtime_state
 
 DEFAULT_TIMEOUT_SECONDS: Final = 5.0
+DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_CLIENT_READY_ATTEMPTS: Final = 10
 DEFAULT_CLIENT_READY_DELAY_SECONDS: Final = 1.0
 DEFAULT_TCP_PROBE_TIMEOUT_SECONDS: Final = 1.0

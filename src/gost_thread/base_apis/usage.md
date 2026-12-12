@@ -487,8 +487,12 @@ restored_config_files
 
 ## 7. 启动矿工
 
-`start_miner()` 会先确认 GOST client 可用及其本地 `MINER_POOL` 可连接，再
-启用并启动 `pearl-miner.service`。它不会只执行一条裸 `systemctl start`。
+`start_miner()` 会先确认 GOST client 可用及其本地 `MINER_POOL` 可连接，
+查询 `pearl-miner.service` 的 `UnitFileState`，仅在尚未启用时执行
+`systemctl enable`，最后启动服务。它不会在每次启动时重复执行 `enable`。
+
+启动、停止、重启和通用服务动作的函数默认使用 60 秒的单命令超时，为交互式
+sudo/polkit 认证和 `daemon-reload` 留出时间；纯状态查询仍默认使用 5 秒。
 
 ### 7.1 启动当前 profile
 

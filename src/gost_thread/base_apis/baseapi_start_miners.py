@@ -22,8 +22,8 @@ from gost_thread.base_apis.baseapi_switch_profile import (
 from gost_thread.base_apis.baseapi_service_control import (
     DEFAULT_CLIENT_READY_ATTEMPTS,
     DEFAULT_CLIENT_READY_DELAY_SECONDS,
+    DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     DEFAULT_TCP_PROBE_TIMEOUT_SECONDS,
-    DEFAULT_TIMEOUT_SECONDS,
     BaseApiMinerServiceControl,
     CommandResult,
     CommandRunner,
@@ -102,9 +102,10 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         api_runtime: NodeAPIRuntime | None = None,
         config_dir: str | os.PathLike[str] | None = None,
         configuration_syncer: Callable[[], None] | None = None,
+        timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
+        super().__init__(timeout=timeout, **kwargs)
         self.profile_switcher = profile_switcher
         self.node_enroller = node_enroller
         self.api_runtime = api_runtime
@@ -218,18 +219,20 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 error=f"{self.service_name} is not installed",
             )
 
-        enable_result = self.run_systemctl("enable", self.service_name)
-        if not enable_result.succeeded:
-            return self._failure(
-                self._command_error(
-                    enable_result,
-                    f"Unable to enable {self.service_name}",
-                ),
-                switched_profile=switched_profile,
-                client_restarted=client_restarted,
-                node_enrolled=node_enrolled,
-                api_started=api_started,
-            )
+        service_status = self.get_service_status(self.service_name)
+        if service_status.unit_file_state != "enabled":
+            enable_result = self.run_systemctl("enable", self.service_name)
+            if not enable_result.succeeded:
+                return self._failure(
+                    self._command_error(
+                        enable_result,
+                        f"Unable to enable {self.service_name}",
+                    ),
+                    switched_profile=switched_profile,
+                    client_restarted=client_restarted,
+                    node_enrolled=node_enrolled,
+                    api_started=api_started,
+                )
 
         start_result = self.run_systemctl("start", self.service_name)
         service_status = self.get_service_status(self.service_name)
@@ -392,7 +395,7 @@ def start_miner(
     node_enroller: NodeEnroller | None = None,
     api_runtime: NodeAPIRuntime | None = None,
     config_dir: str | os.PathLike[str] | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     client_ready_attempts: int = DEFAULT_CLIENT_READY_ATTEMPTS,
     client_ready_delay: float = DEFAULT_CLIENT_READY_DELAY_SECONDS,
     tcp_probe_timeout: float = DEFAULT_TCP_PROBE_TIMEOUT_SECONDS,
@@ -438,7 +441,7 @@ def start_miners(
     node_enroller: NodeEnroller | None = None,
     api_runtime: NodeAPIRuntime | None = None,
     config_dir: str | os.PathLike[str] | None = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_SERVICE_ACTION_TIMEOUT_SECONDS,
     client_ready_attempts: int = DEFAULT_CLIENT_READY_ATTEMPTS,
     client_ready_delay: float = DEFAULT_CLIENT_READY_DELAY_SECONDS,
     tcp_probe_timeout: float = DEFAULT_TCP_PROBE_TIMEOUT_SECONDS,

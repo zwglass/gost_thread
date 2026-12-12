@@ -29,6 +29,7 @@ def service_status(*, active: bool) -> ServiceStatus:
 class BaseApiManageServicesTests(unittest.TestCase):
     def test_start_runs_systemctl_and_confirms_running_state(self) -> None:
         commands: list[tuple[str, ...]] = []
+        timeouts: list[float] = []
 
         def runner(
             arguments: object,
@@ -39,6 +40,7 @@ class BaseApiManageServicesTests(unittest.TestCase):
             self.assertGreater(timeout, 0)
             argv = tuple(arguments)  # type: ignore[arg-type]
             commands.append(argv)
+            timeouts.append(timeout)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         api = BaseApiManageServices(
@@ -55,6 +57,7 @@ class BaseApiManageServicesTests(unittest.TestCase):
             commands,
             [("systemctl", "start", GOST_CLIENT_SERVICE)],
         )
+        self.assertEqual(timeouts, [60.0])
 
     def test_stop_requires_command_success_and_inactive_state(self) -> None:
         commands: list[tuple[str, ...]] = []
