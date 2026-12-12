@@ -11,9 +11,10 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from gost_thread.base_apis.baseapi_status import (
     DEFAULT_SERVICE_NAMES,
     GOST_CLIENT_SERVICE,
     GOST_SERVER_SERVICE,
+    MINER_SERVICE,
     format_mining_status,
     get_mining_status,
 )
@@ -156,6 +158,120 @@ def _copy_project_config_files(layout: PathLayout) -> None:
             destination_file=destination_file,
             mode=mode,
         )
+
+
+def _system_deployment_active(layout: PathLayout) -> bool:
+    """Return whether the layout already represents a system deployment."""
+
+    if layout.config_dir.is_dir():
+        return True
+    return any(
+        (layout.systemd_dir / service).is_file()
+        for service in (*GOST_SERVICES, MINER_SERVICE)
+    )
+
+
+def _run_config_sync_command(
+    arguments: Sequence[str],
+    *,
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(arguments),
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _sync_user_config_to_system(
+    source_layout: PathLayout,
+    *,
+    target_layout: PathLayout | None = None,
+    timeout: float = 30.0,
+    command_runner: (
+        Callable[..., subprocess.CompletedProcess[str]] | None
+    ) = None,
+) -> tuple[Path, ...]:
+    """Copy generated user TOML files into an active system deployment."""
+
+    target = target_layout or PathLayout.system()
+    if source_layout.scope.value == "system":
+        return ()
+    if (
+        source_layout.config_dir.resolve(strict=False)
+        == target.config_dir.resolve(strict=False)
+    ):
+        return ()
+    if not _system_deployment_active(target):
+        return ()
+
+    entries = (
+        (source_layout.config_file, target.config_file, CONFIG_FILE_MODE),
+        (
+            source_layout.miners_catalog_file,
+            target.miners_catalog_file,
+            0o644,
+        ),
+        (
+            source_layout.runtime_state_file,
+            target.runtime_state_file,
+            CONFIG_FILE_MODE,
+        ),
+    )
+    existing = tuple(entry for entry in entries if entry[0].is_file())
+    if not existing:
+        return ()
+
+    prefix = (
+        ()
+        if getattr(os, "geteuid", lambda: 1)() == 0
+        else ("sudo",)
+    )
+    commands = [
+        (
+            *prefix,
+            "install",
+            "-d",
+            "-m",
+            "0755",
+            str(target.config_dir),
+        ),
+        *(
+            (
+                *prefix,
+                "install",
+                "-m",
+                f"{mode:04o}",
+                str(source),
+                str(destination),
+            )
+            for source, destination, mode in existing
+        ),
+    ]
+    runner = command_runner or _run_config_sync_command
+    for arguments in commands:
+        try:
+            completed = runner(arguments, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ConfigError(
+                f"Timed out while synchronizing system configuration: "
+                f"{arguments[0]}"
+            ) from exc
+        except OSError as exc:
+            raise ConfigError(
+                f"Unable to synchronize system configuration: {exc}"
+            ) from exc
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            suffix = f": {detail}" if detail else ""
+            raise ConfigError(
+                "Unable to synchronize system configuration"
+                f"{suffix}"
+            )
+    return tuple(destination for _source, destination, _mode in existing)
 
 
 def _runtime_file(args: argparse.Namespace | None = None) -> Path:
@@ -831,6 +947,10 @@ def _command_profiles_use(args: argparse.Namespace) -> int:
         miner=args.miner,
         miner_args=args.miner_arg,
     )
+    _sync_user_config_to_system(
+        _layout(args),
+        timeout=_timeout(args, 30.0),
+    )
     if _wants_json(args):
         _print_json(_profile_result_data(result))
     else:
@@ -1002,6 +1122,10 @@ def _run_miner_install(
     selected = _selected_miners(args)
     layout = _miners_layout(args)
     _copy_project_config_files(layout)
+    _sync_user_config_to_system(
+        layout,
+        timeout=_timeout(args, 30.0),
+    )
     progress_printer: _MinerProgressPrinter | None = None
     progress_callback = None
     if not _wants_json(args) and not getattr(args, "no_progress", False):
@@ -1074,6 +1198,11 @@ def _command_miners_install(args: argparse.Namespace) -> int:
 
 def _command_install(args: argparse.Namespace) -> int:
     layout = _layout(args)
+    _copy_project_config_files(layout)
+    _sync_user_config_to_system(
+        layout,
+        timeout=_timeout(args, 30.0),
+    )
     service_result = install_gost(
         role=args.role,
         no_systemd=args.no_systemd,
@@ -1166,6 +1295,10 @@ def _command_miners_start(args: argparse.Namespace) -> int:
         use_sudo=use_sudo,
         runtime_file=layout.runtime_state_file,
         config_dir=layout.config_dir,
+        configuration_syncer=lambda: _sync_user_config_to_system(
+            layout,
+            timeout=_timeout(args, 30.0),
+        ),
         timeout=_timeout(args, 5.0),
     ).start_miner(
         pool=args.pool,
@@ -1207,6 +1340,10 @@ def _command_services_install(args: argparse.Namespace) -> int:
         systemd_dir=layout.systemd_dir,
         systemd_template_dir=layout.systemd_template_dir,
         systemctl_command=args.systemctl,
+        timeout=_timeout(args, 30.0),
+    )
+    _sync_user_config_to_system(
+        layout,
         timeout=_timeout(args, 30.0),
     )
     if _wants_json(args):

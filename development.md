@@ -7,6 +7,14 @@
 当前实现以 Python CLI 为主入口。用户配置只使用 `config.toml` 和
 `miners.toml`；`.env` 配置不再读取。
 
+## 开发原则
+
+所有文件夹和文件路径必须从 `src/gost_thread/base_utils/paths.py` 中的
+`PathLayout` 获取。业务代码、CLI、API、安装器和测试辅助代码不得使用
+`Path.home()`、手工拼接应用目录，或直接声明 `/etc/gost-thread` 等路径常量；
+用户、系统、配置、数据、缓存、运行时和 systemd 路径都必须通过对应的
+`PathLayout` 属性或方法解析。
+
 ## 1. 当前基线
 
 项目目前包含以下主要入口：

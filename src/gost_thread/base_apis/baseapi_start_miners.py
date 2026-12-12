@@ -101,6 +101,7 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         node_enroller: NodeEnroller | None = None,
         api_runtime: NodeAPIRuntime | None = None,
         config_dir: str | os.PathLike[str] | None = None,
+        configuration_syncer: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -108,6 +109,7 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
         self.node_enroller = node_enroller
         self.api_runtime = api_runtime
         self.profile_config_dir = config_dir
+        self.configuration_syncer = configuration_syncer
 
     def start_miner(
         self,
@@ -125,6 +127,8 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
             self._validate_profile_options(pool, miner, options)
         except InvalidMinerServiceArgumentError as exc:
             return self._failure(str(exc))
+
+        self._sync_configuration()
 
         if self.node_enroller is not None:
             try:
@@ -158,6 +162,7 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                     api_started=api_started,
                 )
 
+            self._sync_configuration()
             _, start_result = self.restart_client()
             client_restarted = True
             if not start_result.succeeded:
@@ -293,6 +298,10 @@ class BaseApiStartMiners(BaseApiMinerServiceControl):
                 miner_args=miner_args,
             ),
         )
+
+    def _sync_configuration(self) -> None:
+        if self.configuration_syncer is not None:
+            self.configuration_syncer()
 
     def _switch_profile(
         self,

@@ -301,6 +301,22 @@ class PathLayoutTests(unittest.TestCase):
             self.assertEqual(layout.scope, AppScope.USER)
             self.assertEqual(layout.config_dir, Path(tmp).resolve())
 
+    def test_system_layout_ignores_user_path_overrides(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GOST_THREAD_CONFIG_DIR": "/should/not/be/read",
+                "GOST_THREAD_SCOPE": "user",
+            },
+        ):
+            layout = PathLayout.system()
+
+        self.assertEqual(layout.scope, AppScope.SYSTEM)
+        self.assertEqual(
+            layout.config_dir,
+            deployment_config_dir(environ={}),
+        )
+
     def test_deployment_config_dir_has_automatic_defaults_and_overrides(
         self,
     ) -> None:

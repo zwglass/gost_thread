@@ -318,6 +318,12 @@ class PathLayout:
 
         return cls.current(scope=scope, environ=environ)
 
+    @classmethod
+    def system(cls) -> PathLayout:
+        """Return the system deployment layout without user path overrides."""
+
+        return cls(scope=AppScope.SYSTEM)
+
     def _platform_defaults(self) -> dict[str, Path]:
         if self.scope is AppScope.SYSTEM:
             return {

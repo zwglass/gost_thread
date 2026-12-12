@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -34,7 +35,8 @@ from gost_thread.base_apis.baseapi_status import (
 )
 from gost_thread.base_apis.baseapi_node_runtime import NodeEnrollmentResult
 from gost_thread.base_apis.baseapi_switch_profile import ProfileSwitchResult
-from gost_thread.cli import main
+from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.cli import _sync_user_config_to_system, main
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -111,6 +113,104 @@ class CliTests(unittest.TestCase):
         names = {profile["name"] for profile in payload["data"]}
         self.assertIn("luckypool", names)
         self.assertNotIn("kryptex-krig-miner", names)
+
+    def test_syncs_generated_user_configs_to_system_layout(self) -> None:
+        runtime_file = self.config_dir / "runtime.toml"
+        runtime_file.write_text(
+            'schema_version = 1\nactive_pool = "pearlhash"\n',
+            encoding="utf-8",
+        )
+        target_dir = self.root / "system-config"
+        target_dir.mkdir()
+        target_layout = PathLayout(
+            scope=AppScope.SYSTEM,
+            config_dir=target_dir,
+            systemd_dir=self.root / "systemd",
+        )
+        calls: list[tuple[str, ...]] = []
+
+        def runner(
+            arguments: Any,
+            *,
+            timeout: float,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = tuple(arguments)
+            calls.append(argv)
+            self.assertEqual(timeout, 17.0)
+            if argv[1:3] == ("install", "-m"):
+                shutil.copyfile(argv[-2], argv[-1])
+                os.chmod(argv[-1], int(argv[3], 8))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch(
+            "gost_thread.cli.os.geteuid",
+            return_value=1000,
+        ):
+            source_layout = PathLayout.current()
+            copied = _sync_user_config_to_system(
+                source_layout,
+                target_layout=target_layout,
+                timeout=17.0,
+                command_runner=runner,
+            )
+
+        self.assertEqual(
+            copied,
+            (
+                target_layout.config_file,
+                target_layout.miners_catalog_file,
+                target_layout.runtime_state_file,
+            ),
+        )
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "sudo",
+                    "install",
+                    "-d",
+                    "-m",
+                    "0755",
+                    str(target_layout.config_dir),
+                ),
+                (
+                    "sudo",
+                    "install",
+                    "-m",
+                    "0600",
+                    str(source_layout.config_file),
+                    str(target_layout.config_file),
+                ),
+                (
+                    "sudo",
+                    "install",
+                    "-m",
+                    "0644",
+                    str(source_layout.miners_catalog_file),
+                    str(target_layout.miners_catalog_file),
+                ),
+                (
+                    "sudo",
+                    "install",
+                    "-m",
+                    "0600",
+                    str(source_layout.runtime_state_file),
+                    str(target_layout.runtime_state_file),
+                ),
+            ],
+        )
+        self.assertEqual(
+            target_layout.config_file.read_bytes(),
+            (self.config_dir / "config.toml").read_bytes(),
+        )
+        self.assertEqual(
+            target_layout.runtime_state_file.read_bytes(),
+            runtime_file.read_bytes(),
+        )
+        self.assertEqual(
+            target_layout.config_file.stat().st_mode & 0o777,
+            0o600,
+        )
 
     def test_profiles_validate_returns_stable_exit_code(self) -> None:
         code, stdout, _stderr = run_cli(
@@ -328,6 +428,10 @@ class CliTests(unittest.TestCase):
                 "gost_thread.cli.BaseApiInstallMiners",
                 side_effect=create_installer,
             ),
+            mock.patch(
+                "gost_thread.cli._sync_user_config_to_system",
+                return_value=(),
+            ) as sync_system,
         ):
             code, _stdout, stderr = run_cli(
                 "miners",
@@ -341,6 +445,7 @@ class CliTests(unittest.TestCase):
             ("wildrig",),
             update=False,
         )
+        sync_system.assert_called_once()
 
     def test_miners_install_service_uses_path_layout_config_dir(self) -> None:
         result = MinerInstallResult(
@@ -438,7 +543,10 @@ class CliTests(unittest.TestCase):
         with mock.patch(
             "gost_thread.cli.BaseApiSwitchProfile.switch",
             return_value=result,
-        ):
+        ), mock.patch(
+            "gost_thread.cli._sync_user_config_to_system",
+            return_value=(),
+        ) as sync_system:
             code, stdout, _stderr = run_cli(
                 "profiles",
                 "use",
@@ -454,6 +562,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["data"]["miner_args_count"], 4)
         self.assertNotIn("secret-wallet", stdout)
         self.assertNotIn("miner_args", payload["data"])
+        sync_system.assert_called_once()
 
     def test_unknown_profile_returns_json_error(self) -> None:
         code, stdout, _stderr = run_cli(
@@ -890,6 +999,14 @@ class CliTests(unittest.TestCase):
             start_class.call_args.kwargs["config_dir"],
             self.config_dir.resolve(),
         )
+        syncer = start_class.call_args.kwargs["configuration_syncer"]
+        self.assertIsNotNone(syncer)
+        with mock.patch(
+            "gost_thread.cli._sync_user_config_to_system",
+            return_value=(),
+        ) as sync_system:
+            syncer()
+        sync_system.assert_called_once()
 
     def test_top_level_start_and_stop_use_standard_handlers(self) -> None:
         start_result = mock.Mock(

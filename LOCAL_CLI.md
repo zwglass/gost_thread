@@ -58,6 +58,15 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 `[profile_defaults]`。运行时文件、GOST 配置和 systemd unit 的路径全部来自
 同一个 `PathLayout`，CLI 不接受路径参数。
 
+当 `PathLayout.system()` 对应的 systemd unit 或配置目录已经存在时，
+`install`、`start`、`profiles use`、`miners install/update` 和
+`services install` 会把当前用户配置目录中最新的 `config.toml`、
+`miners.toml` 和存在的 `runtime.toml` 同步到 `PathLayout.system()` 的对应
+`config_file`、`miners_catalog_file` 和 `runtime_state_file`。同步通过
+`install` 原子替换文件，`config.toml` 和 `runtime.toml` 使用 `0600`，
+`miners.toml` 使用 `0644`；普通用户需要时自动调用 `sudo`。所有源路径和
+目标路径均由 `PathLayout` 提供。
+
 ## 前台运行
 
 direct runner 已完全由 Python 实现，不读写 env 运行状态：
