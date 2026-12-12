@@ -1288,9 +1288,6 @@ class BaseApiSwitchProfile:
         try:
             return self._command_runner(
                 tuple(arguments),
-                check=False,
-                capture_output=True,
-                text=True,
                 timeout=DEFAULT_COMMAND_TIMEOUT_SECONDS,
                 env=None if environment is None else dict(environment),
             )

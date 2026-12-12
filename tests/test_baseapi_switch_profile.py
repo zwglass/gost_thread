@@ -138,10 +138,12 @@ class BaseApiSwitchProfileTests(unittest.TestCase):
 
         def runner(
             arguments: Any,
-            **kwargs: Any,
+            *,
+            timeout: float,
+            env: dict[str, str] | None = None,
         ) -> subprocess.CompletedProcess[str]:
             argv = tuple(arguments)
-            calls.append((argv, kwargs.get("env")))
+            calls.append((argv, env))
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         api = BaseApiSwitchProfile(
