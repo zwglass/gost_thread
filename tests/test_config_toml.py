@@ -74,6 +74,8 @@ class TomlConfigurationTests(unittest.TestCase):
                 "port": 8766,
                 "log_level": "debug",
                 "access_log": False,
+                "ssl_certfile": "tls/fullchain.pem",
+                "ssl_keyfile": "tls/key.pem",
                 "role": "gateway",
                 "use_sudo": False,
                 "systemctl": "/usr/bin/systemctl",
@@ -87,6 +89,7 @@ class TomlConfigurationTests(unittest.TestCase):
             {
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
+                "ca_bundle": "tls/keycloak-ca.pem",
                 "required_roles": ["admin", "operator"],
                 "scope": "openid profile email offline_access",
                 "client_id": "gateway-client",
@@ -132,6 +135,8 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertEqual(config.api.port, 8766)
         self.assertEqual(config.api.log_level, "debug")
         self.assertFalse(config.api.access_log)
+        self.assertEqual(config.api.ssl_certfile, "tls/fullchain.pem")
+        self.assertEqual(config.api.ssl_keyfile, "tls/key.pem")
         self.assertEqual(config.api.role, "gateway")
         self.assertFalse(config.api.use_sudo)
         self.assertEqual(config.api.systemctl, "/usr/bin/systemctl")
@@ -151,6 +156,10 @@ class TomlConfigurationTests(unittest.TestCase):
             "openid profile email offline_access",
         )
         self.assertEqual(config.api.oidc.client_id, "gateway-client")
+        self.assertEqual(
+            config.api.oidc.ca_bundle,
+            "tls/keycloak-ca.pem",
+        )
         self.assertEqual(
             config.api.oidc.token_endpoint_auth_method,
             "client_secret_basic",
@@ -178,6 +187,18 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertNotIn("shared-bootstrap-key", shown)
         self.assertNotIn("client-secret-value", shown)
         self.assertNotIn("session-encryption-key", shown)
+
+    def test_tls_certificate_and_key_must_be_configured_together(self) -> None:
+        document = tomllib.loads(
+            self.config_file.read_text(encoding="utf-8")
+        )
+        document["api"]["ssl_certfile"] = "tls/fullchain.pem"
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "ssl_certfile and .*ssl_keyfile",
+        ):
+            validate_app_document(document)
 
     def test_api_runtime_paths_are_rejected(self) -> None:
         for key, value in (

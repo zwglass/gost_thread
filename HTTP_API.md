@@ -23,6 +23,8 @@ host = "127.0.0.1"
 port = 8765
 log_level = "info"
 access_log = true
+ssl_certfile = ""
+ssl_keyfile = ""
 role = "standalone"
 use_sudo = false
 api_token = "dev-token"
@@ -43,6 +45,12 @@ Swagger UI http://127.0.0.1:8765/docs
 OpenAPI:   http://127.0.0.1:8765/openapi.json
 Health:    http://127.0.0.1:8765/health
 ```
+
+如需由 Uvicorn 直接提供 HTTPS，将 `ssl_certfile` 和 `ssl_keyfile` 同时设置为
+证书及私钥路径；相对路径以当前 scope 的配置目录为基准。两者只能成对配置。
+使用反向代理终止 TLS 时保持两者为空，并优先将 Uvicorn 绑定到 loopback。
+Gateway 的公开 URL、Keycloak CA 和回调配置详见
+[AUTH_GATEWAY.md](AUTH_GATEWAY.md)。
 
 查看启动参数：
 

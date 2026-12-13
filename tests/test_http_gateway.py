@@ -423,6 +423,33 @@ class GatewayAPITests(unittest.TestCase):
             },
         )
 
+    def test_gateway_auth_config_derives_url_from_request(self) -> None:
+        settings = replace(
+            self.settings,
+            gateway_url=None,
+            oidc_issuer="https://192.168.3.224:8080/realms/ai-platform",
+            oidc_audience="ai-platform-api",
+            oidc_authorized_party="ai-platform-web",
+            oidc_scope="openid profile email",
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                service=self.service,
+                oidc_verifier=self.verifier,
+                gateway_http_client=self.gateway_client,
+            ),
+            base_url="https://192.168.3.224:8766",
+        )
+
+        response = client.get("/api/v1/gateway/auth-config")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json()["data"]["gateway_url"],
+            "https://192.168.3.224:8766",
+        )
+
     def test_cookie_session_login_business_refresh_and_logout(self) -> None:
         settings = replace(
             self.settings,

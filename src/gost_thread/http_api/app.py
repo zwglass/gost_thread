@@ -238,6 +238,14 @@ def _origin(value: str) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _gateway_public_url(request: Request) -> str | None:
+    configured = _state(request).settings.gateway_url
+    if configured is not None:
+        return configured
+    candidate = str(request.base_url).rstrip("/")
+    return candidate if _origin(candidate) is not None else None
+
+
 def _allowed_browser_origins(settings: APISettings) -> frozenset[str]:
     origins = {
         origin
@@ -1000,6 +1008,11 @@ def create_app(
             issuer=selected_settings.oidc_issuer,
             audience=selected_settings.oidc_audience,
             jwks_url=selected_settings.oidc_jwks_url,
+            ca_bundle=(
+                str(selected_settings.oidc_ca_bundle)
+                if selected_settings.oidc_ca_bundle is not None
+                else None
+            ),
             algorithms=selected_settings.oidc_algorithms,
             roles_claim=selected_settings.oidc_roles_claim,
             authorized_party=selected_settings.oidc_authorized_party,
@@ -1072,6 +1085,11 @@ def create_app(
                 selected_settings.oidc_token_endpoint_auth_method
             ),
             jwks_url=selected_settings.oidc_jwks_url,
+            ca_bundle=(
+                str(selected_settings.oidc_ca_bundle)
+                if selected_settings.oidc_ca_bundle is not None
+                else None
+            ),
             algorithms=selected_settings.oidc_algorithms,
             roles_claim=selected_settings.oidc_roles_claim,
             authorized_party=selected_settings.oidc_authorized_party,
@@ -1294,7 +1312,7 @@ def create_app(
             {
                 "node": node.to_dict(),
                 "owner_user_id": owner_user_id,
-                "gateway_url": state.settings.gateway_url,
+                "gateway_url": _gateway_public_url(request),
                 "node_id": node.id,
                 "node_signing_key": signing_key,
                 "enrollment_method": enrollment_method,
@@ -1558,8 +1576,9 @@ def create_app(
         )
         def gateway_auth_config(request: Request) -> JSONResponse:
             settings = _state(request).settings
+            gateway_url = _gateway_public_url(request)
             if (
-                settings.gateway_url is None
+                gateway_url is None
                 or settings.oidc_issuer is None
                 or settings.oidc_audience is None
                 or settings.oidc_client_id is None
@@ -1571,7 +1590,7 @@ def create_app(
             return _ok(
                 request,
                 {
-                    "gateway_url": settings.gateway_url,
+                    "gateway_url": gateway_url,
                     "role": settings.role.value,
                     "oidc": {
                         "issuer": settings.oidc_issuer,

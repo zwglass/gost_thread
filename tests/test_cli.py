@@ -898,6 +898,68 @@ class CliTests(unittest.TestCase):
             access_log=False,
         )
 
+    def test_api_serve_supports_direct_https_and_custom_oidc_ca(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "0.0.0.0",
+                "port": 8766,
+                "role": "gateway",
+                "cors_origins": ["https://app.example"],
+                "ssl_certfile": "tls/server.crt",
+                "ssl_keyfile": "tls/server.key",
+            }
+        )
+        document["api"]["oidc"].update(
+            {
+                "issuer": "https://id.example.com/realms/main",
+                "audience": "gost-thread-gateway",
+                "ca_bundle": "tls/idp-ca.pem",
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "signing_key": "x" * 32,
+                "allowed_node_hosts": ["10.0.0.21"],
+            }
+        )
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+        tls_dir = self.config_dir / "tls"
+        tls_dir.mkdir()
+        for name in ("server.crt", "server.key", "idp-ca.pem"):
+            (tls_dir / name).write_text("test", encoding="utf-8")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GOST_THREAD_CONFIG_DIR": str(self.config_dir),
+                    "GOST_THREAD_SCOPE": "user",
+                },
+            ),
+            mock.patch("uvicorn.run") as uvicorn_run,
+            mock.patch("gost_thread.http_api.create_app") as create_app,
+        ):
+            code, _stdout, stderr = run_cli("api", "serve")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        settings = create_app.call_args.args[0]
+        self.assertEqual(
+            settings.oidc_ca_bundle,
+            (tls_dir / "idp-ca.pem").resolve(),
+        )
+        uvicorn_run.assert_called_once_with(
+            create_app.return_value,
+            host="0.0.0.0",
+            port=8766,
+            log_level="info",
+            access_log=True,
+            ssl_certfile=str((tls_dir / "server.crt").resolve()),
+            ssl_keyfile=str((tls_dir / "server.key").resolve()),
+        )
+
     def test_api_serve_persists_generated_enrollment_code_in_project(
         self,
     ) -> None:

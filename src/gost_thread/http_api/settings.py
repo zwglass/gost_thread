@@ -50,6 +50,13 @@ def _absolute_path(value: str | os.PathLike[str]) -> Path:
     return path.resolve(strict=False)
 
 
+def _configured_file(value: str | os.PathLike[str], root: Path) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    return path.resolve(strict=False)
+
+
 def _normalize_cors_origins(
     origins: str | Sequence[str],
 ) -> tuple[str, ...]:
@@ -127,6 +134,7 @@ class APISettings:
     oidc_issuer: str | None = None
     oidc_audience: str | None = None
     oidc_jwks_url: str | None = None
+    oidc_ca_bundle: Path | None = None
     oidc_algorithms: tuple[str, ...] = DEFAULT_OIDC_ALGORITHMS
     oidc_roles_claim: str = "groups"
     oidc_required_role: str | None = None
@@ -245,6 +253,17 @@ class APISettings:
                 self,
                 "oidc_jwks_url",
                 self.oidc_jwks_url.strip() or None,
+            )
+        if self.oidc_ca_bundle is not None:
+            selected_ca_bundle = _absolute_path(self.oidc_ca_bundle)
+            if not selected_ca_bundle.is_file():
+                raise ValueError(
+                    "oidc_ca_bundle must reference an existing file"
+                )
+            object.__setattr__(
+                self,
+                "oidc_ca_bundle",
+                selected_ca_bundle,
             )
         selected_roles_claim = self.oidc_roles_claim.strip()
         if not selected_roles_claim:
@@ -485,6 +504,19 @@ class APISettings:
             oidc_issuer=values.get("GOST_THREAD_OIDC_ISSUER"),
             oidc_audience=values.get("GOST_THREAD_OIDC_AUDIENCE"),
             oidc_jwks_url=values.get("GOST_THREAD_OIDC_JWKS_URL"),
+            oidc_ca_bundle=(
+                _configured_file(
+                    ca_bundle,
+                    selected_config,
+                )
+                if (
+                    ca_bundle := values.get(
+                        "GOST_THREAD_OIDC_CA_BUNDLE",
+                        "",
+                    ).strip()
+                )
+                else None
+            ),
             oidc_algorithms=_normalize_list(
                 values.get(
                     "GOST_THREAD_OIDC_ALGORITHMS",
@@ -633,6 +665,7 @@ class APISettings:
                 "node-auth gateway_url does not match api.gateway.url"
             )
         path_layout = selected_layout
+        selected_ca_bundle = config.oidc.ca_bundle.strip()
         return cls(
             config_dir=selected_config,
             project_dir=selected_project,
@@ -653,6 +686,14 @@ class APISettings:
             oidc_issuer=config.oidc.issuer,
             oidc_audience=config.oidc.audience,
             oidc_jwks_url=config.oidc.jwks_url,
+            oidc_ca_bundle=(
+                _configured_file(
+                    selected_ca_bundle,
+                    selected_config,
+                )
+                if selected_ca_bundle
+                else None
+            ),
             oidc_algorithms=config.oidc.algorithms,
             oidc_roles_claim=config.oidc.roles_claim,
             oidc_required_roles=config.oidc.required_roles,

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import secrets
+import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,6 +23,8 @@ from gost_thread.http_api.auth import (
     IdentityVerifier,
     OIDCVerifier,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class OIDCBFFError(ValueError):
@@ -88,6 +92,7 @@ class OIDCBFFClient:
         post_logout_redirect_uri: str | None = None,
         token_endpoint_auth_method: str = "none",
         jwks_url: str | None = None,
+        ca_bundle: str | None = None,
         algorithms: tuple[str, ...] = ("RS256",),
         roles_claim: str = "groups",
         authorized_party: str | None = None,
@@ -108,10 +113,16 @@ class OIDCBFFClient:
         self.roles_claim = roles_claim
         self.authorized_party = authorized_party
         self.timeout = timeout
+        self._ssl_context = (
+            ssl.create_default_context(cafile=ca_bundle)
+            if ca_bundle is not None
+            else None
+        )
         self.verifier = verifier or OIDCVerifier(
             issuer=self.issuer,
             audience=self.audience,
             jwks_url=self.jwks_url,
+            ca_bundle=ca_bundle,
             algorithms=self.algorithms,
             roles_claim=self.roles_claim,
             authorized_party=self.authorized_party,
@@ -136,6 +147,11 @@ class OIDCBFFClient:
                 response.raise_for_status()
                 document = response.json()
             except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "OIDC discovery request failed for %s: %s",
+                    url,
+                    exc,
+                )
                 raise OIDCBFFError(
                     "could not load OIDC discovery document"
                 ) from exc
@@ -438,6 +454,7 @@ class OIDCBFFClient:
                     cache_jwk_set=True,
                     lifespan=300,
                     timeout=10,
+                    ssl_context=self._ssl_context,
                 )
             return self._jwks_client
 
@@ -452,6 +469,7 @@ class OIDCBFFClient:
         async with httpx.AsyncClient(
             timeout=self.timeout,
             follow_redirects=False,
+            verify=self._ssl_context or True,
         ) as client:
             return await client.request(method, url, **kwargs)
 

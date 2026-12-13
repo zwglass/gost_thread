@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import ssl
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
 import jwt
 from jwt import PyJWKClient
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_ASYMMETRIC_ALGORITHMS = frozenset(
     {
@@ -60,6 +64,7 @@ class OIDCVerifier:
         issuer: str,
         audience: str,
         jwks_url: str | None = None,
+        ca_bundle: str | None = None,
         algorithms: tuple[str, ...] = ("RS256",),
         roles_claim: str = "groups",
         authorized_party: str | None = None,
@@ -90,6 +95,11 @@ class OIDCVerifier:
         self.issuer = issuer.rstrip("/")
         self.audience = audience
         self._jwks_url = jwks_url
+        self._ssl_context = (
+            ssl.create_default_context(cafile=ca_bundle)
+            if ca_bundle is not None
+            else None
+        )
         self.algorithms = algorithms
         self.roles_claim = selected_roles_claim
         self.authorized_party = selected_authorized_party
@@ -152,6 +162,7 @@ class OIDCVerifier:
                 cache_jwk_set=True,
                 lifespan=300,
                 timeout=10,
+                ssl_context=self._ssl_context,
             )
         return self._jwks_client
 
@@ -162,10 +173,19 @@ class OIDCVerifier:
             f"{self.issuer}/.well-known/openid-configuration"
         )
         try:
-            response = httpx.get(discovery_url, timeout=10)
+            response = httpx.get(
+                discovery_url,
+                timeout=10,
+                verify=self._ssl_context or True,
+            )
             response.raise_for_status()
             document = response.json()
         except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "OIDC discovery request failed for %s: %s",
+                discovery_url,
+                exc,
+            )
             raise AuthenticationError(
                 "could not load OIDC discovery document"
             ) from exc

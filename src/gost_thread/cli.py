@@ -754,6 +754,14 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("critical", "error", "warning", "info", "debug", "trace"),
         help="override the configured Uvicorn log level",
     )
+    api_serve.add_argument(
+        "--ssl-certfile",
+        help="override [api].ssl_certfile for direct HTTPS",
+    )
+    api_serve.add_argument(
+        "--ssl-keyfile",
+        help="override [api].ssl_keyfile for direct HTTPS",
+    )
     access_log = api_serve.add_mutually_exclusive_group()
     access_log.add_argument(
         "--access-log",
@@ -1505,6 +1513,13 @@ def _command_services_wait_miner_pool(args: argparse.Namespace) -> int:
     )
 
 
+def _config_relative_path(value: str, config_dir: Path) -> str:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = config_dir / path
+    return str(path.resolve(strict=False))
+
+
 def _command_api_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -1551,6 +1566,25 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         if args.access_log is None
         else args.access_log
     )
+    ssl_certfile = (
+        args.ssl_certfile or api_config.ssl_certfile
+    ).strip()
+    ssl_keyfile = (
+        args.ssl_keyfile or api_config.ssl_keyfile
+    ).strip()
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ValueError(
+            "ssl-certfile and ssl-keyfile must be configured together"
+        )
+    if ssl_certfile:
+        ssl_certfile = _config_relative_path(
+            ssl_certfile,
+            path_layout.config_dir,
+        )
+        ssl_keyfile = _config_relative_path(
+            ssl_keyfile,
+            path_layout.config_dir,
+        )
     has_remote_identity = (
         settings.role is APIRole.GATEWAY
         and settings.oidc_issuer is not None
@@ -1569,13 +1603,18 @@ def _command_api_serve(args: argparse.Namespace) -> int:
             "remote API binding requires OIDC gateway configuration, "
             "node enrollment, or api.api_token"
         )
-    uvicorn.run(
-        create_app(settings),
-        host=host,
-        port=port,
-        log_level=log_level,
-        access_log=access_log,
-    )
+    uvicorn_options: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "log_level": log_level,
+        "access_log": access_log,
+    }
+    if ssl_certfile:
+        uvicorn_options.update(
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+        )
+    uvicorn.run(create_app(settings), **uvicorn_options)
     return 0
 
 

@@ -481,6 +481,24 @@ class APISettingsTests(unittest.TestCase):
         self.assertEqual(settings.session_idle_ttl_seconds, 900)
         self.assertTrue(settings.oidc_bff_configured)
 
+    def test_environment_resolves_oidc_ca_bundle_relative_to_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = root / "config"
+            config_dir.mkdir()
+            ca_bundle = config_dir / "idp-ca.pem"
+            ca_bundle.write_text("test", encoding="utf-8")
+
+            settings = APISettings.from_environment(
+                environ={
+                    "GOST_THREAD_CONFIG_DIR": str(config_dir),
+                    "GOST_THREAD_PROJECT_DIR": str(root / "project"),
+                    "GOST_THREAD_OIDC_CA_BUNDLE": "idp-ca.pem",
+                },
+            )
+
+        self.assertEqual(settings.oidc_ca_bundle, ca_bundle.resolve())
+
     def test_invalid_gateway_source_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

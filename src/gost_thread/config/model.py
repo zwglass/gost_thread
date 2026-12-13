@@ -63,6 +63,7 @@ class APIOIDCConfig:
     issuer: str = ""
     audience: str = ""
     jwks_url: str = ""
+    ca_bundle: str = ""
     algorithms: tuple[str, ...] = ("RS256",)
     roles_claim: str = "groups"
     required_roles: tuple[str, ...] = ()
@@ -109,6 +110,8 @@ class APIConfig:
     port: int = 8765
     log_level: str = "info"
     access_log: bool = True
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
     role: str = "standalone"
     use_sudo: bool | None = None
     systemctl: str = ""
@@ -412,6 +415,19 @@ def _parse_api_config(
         )
 
     port = _optional_port(api.get("port"), f"{prefix}.port")
+    ssl_certfile = _optional_str(
+        api.get("ssl_certfile"),
+        f"{prefix}.ssl_certfile",
+    ).strip()
+    ssl_keyfile = _optional_str(
+        api.get("ssl_keyfile"),
+        f"{prefix}.ssl_keyfile",
+    ).strip()
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ConfigValidationError(
+            f"{prefix}.ssl_certfile and {prefix}.ssl_keyfile "
+            "must be configured together"
+        )
     cors_value = api.get("cors_origins")
     cors_origins = (
         ("*",)
@@ -437,6 +453,8 @@ def _parse_api_config(
                 default=True,
             )
         ),
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
         role=role,
         use_sudo=_optional_bool(
             api.get("use_sudo"),
@@ -479,6 +497,10 @@ def _parse_api_config(
             jwks_url=_optional_str(
                 oidc.get("jwks_url"),
                 f"{prefix}.oidc.jwks_url",
+            ),
+            ca_bundle=_optional_str(
+                oidc.get("ca_bundle"),
+                f"{prefix}.oidc.ca_bundle",
             ),
             algorithms=(
                 _string_list(

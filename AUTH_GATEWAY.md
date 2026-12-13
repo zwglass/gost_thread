@@ -53,6 +53,7 @@ cors_allow_credentials = true
 issuer = "https://id.example.com/realms/main"
 audience = "gost-thread-gateway"
 jwks_url = "https://id.example.com/jwks"
+ca_bundle = ""
 algorithms = ["RS256"]
 roles_claim = "groups"
 required_roles = ["gost-users"]
@@ -86,12 +87,58 @@ refresh_leeway_seconds = 60
 encryption_key = "<独立且至少 32 字节的随机密钥>"
 ```
 
+### 2.1 Gateway HTTPS 与公开地址
+
+如果 Uvicorn 直接终止 TLS，在 `[api]` 中同时配置证书和私钥：
+
+```toml
+[api]
+host = "0.0.0.0"
+port = 8766
+ssl_certfile = "/etc/gost-thread/tls/fullchain.pem"
+ssl_keyfile = "/etc/gost-thread/tls/privkey.pem"
+```
+
+相对路径以当前 scope 的配置目录为基准。配置后 `api serve` 会直接监听 HTTPS；
+证书必须包含浏览器实际访问地址的 SAN，例如 `192.168.3.224`。
+
+也可以让 Nginx/Caddy 等反向代理终止 TLS，再将 HTTP 转发到 Gateway。此时不要
+配置 `ssl_certfile`/`ssl_keyfile`，并应优先让 Uvicorn 只监听 loopback 地址。
+代理必须保留正确的 `Host` 和 `X-Forwarded-Proto` 请求头。
+
+对 `gateway` 角色，`[api.gateway].url` 可以留空。`auth-config` 和节点注册响应会
+从当前请求的协议和 Host 自动生成公开地址，因此直接 HTTPS 时返回
+`https://192.168.3.224:8766`，经反向代理时返回代理对外的 HTTPS 地址。存在多个
+外部域名、NAT 端口映射或代理请求头不可信时，仍应显式填写该值。
+
+`node` 角色不能用这种方式推导 Gateway 地址，因为节点无法从自己的监听地址得知
+远端 Gateway；节点配置中的 `[api.gateway].url` 仍为必填。
+
+OIDC 的 `redirect_uri` 仍应显式配置，并且必须与 IdP Client 中登记的值完全一致：
+
+```text
+https://192.168.3.224:8766/api/v1/gateway/callback
+```
+
 `jwks_url` 可省略，此时从
 `<issuer>/.well-known/openid-configuration` 获取。`required_roles` 表示任一
 角色匹配即可。`client_id` 是网关向 IdP 发起登录和 Token 交换时使用的 OIDC
 Client；`authorized_party` 是 Access Token 允许的 `azp`。两者应保持一致，或者
 明确配置为同一套 Gateway 客户端。`scope` 必须包含 `openid`；需要长期刷新时，
 根据 IdP 策略加入 `offline_access` 或确保 IdP 为 Code Flow 签发 Refresh Token。
+
+如果 Keycloak 使用私有 CA 或自签名 CA 签发证书，可在 `[api.oidc]` 中指定该 CA
+证书链，而不是关闭 TLS 校验：
+
+```toml
+[api.oidc]
+ca_bundle = "/etc/gost-thread/tls/keycloak-ca.pem"
+```
+
+该 CA 同时用于 Discovery、Token Endpoint、JWKS 和 ID Token 验签所需的证书获取。
+Keycloak 证书必须通过 SAN 匹配 `issuer` 中的主机名或 IP；仅信任 CA 不会绕过
+主机名不匹配。Discovery 失败时，服务日志会记录 issuer、请求 URL 和底层网络或
+TLS 错误，可用 `journalctl -u gost-thread-api -n 100 --no-pager` 查看。
 
 `redirect_uri` 必须与 IdP Client 中登记的地址完全一致。公共客户端使用 PKCE，
 `token_endpoint_auth_method = "none"`；Confidential Client 可设置为
