@@ -65,6 +65,7 @@ class APIOIDCConfig:
     roles_claim: str = "groups"
     required_roles: tuple[str, ...] = ()
     authorized_party: str = ""
+    scope: str = "openid profile email"
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,6 +477,13 @@ def _parse_api_config(
             authorized_party=_optional_str(
                 oidc.get("authorized_party"),
                 f"{prefix}.oidc.authorized_party",
+            ),
+            scope=(
+                _optional_str(
+                    oidc.get("scope"),
+                    f"{prefix}.oidc.scope",
+                ).strip()
+                or "openid profile email"
             ),
         ),
         gateway=APIGatewayConfig(

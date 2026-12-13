@@ -287,6 +287,59 @@ class GatewayAPITests(unittest.TestCase):
         )
         self.assertTrue(signing_key)
 
+    def test_gateway_auth_config_is_public(self) -> None:
+        settings = replace(
+            self.settings,
+            gateway_url="https://192.168.3.224:8766",
+            oidc_issuer=(
+                "https://192.168.3.224:8080/realms/ai-platform"
+            ),
+            oidc_audience="ai-platform-api",
+            oidc_authorized_party="ai-platform-web",
+            oidc_scope="openid profile email",
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                service=self.service,
+                oidc_verifier=self.verifier,
+                gateway_http_client=self.gateway_client,
+            ),
+            client=("192.168.3.100", 50000),
+        )
+
+        response = client.get(
+            "/api/v1/gateway/auth-config",
+            headers={"X-Request-ID": "auth-config-request"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers["X-Request-ID"],
+            "auth-config-request",
+        )
+        self.assertEqual(
+            response.json(),
+            {
+                "ok": True,
+                "data": {
+                    "gateway_url": "https://192.168.3.224:8766",
+                    "role": "gateway",
+                    "oidc": {
+                        "issuer": (
+                            "https://192.168.3.224:8080/realms/"
+                            "ai-platform"
+                        ),
+                        "client_id": "ai-platform-web",
+                        "audience": "ai-platform-api",
+                        "scope": "openid profile email",
+                    },
+                },
+                "error": None,
+                "request_id": "auth-config-request",
+            },
+        )
+
     def test_shared_enrollment_key_can_refresh_the_same_node(self) -> None:
         shared_key = "shared-enrollment-" + "s" * 32
         settings = replace(

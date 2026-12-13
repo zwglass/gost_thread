@@ -87,6 +87,7 @@ class TomlConfigurationTests(unittest.TestCase):
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
                 "required_roles": ["admin", "operator"],
+                "scope": "openid profile email offline_access",
             }
         )
         document["api"]["gateway"].update(
@@ -126,6 +127,10 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertEqual(
             config.api.oidc.required_roles,
             ("admin", "operator"),
+        )
+        self.assertEqual(
+            config.api.oidc.scope,
+            "openid profile email offline_access",
         )
         self.assertEqual(
             config.api.gateway.allowed_node_hosts,

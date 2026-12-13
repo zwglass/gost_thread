@@ -84,6 +84,8 @@ Authorization: Bearer <api.api_token>
 未设置 token 时允许本机无鉴权访问，适合开发。使用身份验证网关和多个节点时，
 不要继续向共享前端分发这个静态 Token，按照
 [AUTH_GATEWAY.md](AUTH_GATEWAY.md) 部署 `gateway` 和 `node` 角色。
+网关角色的 `GET /api/v1/gateway/auth-config` 也是公开接口，用于前端在用户
+只填写 Gateway 地址时发现 OIDC 登录参数。
 
 网关模式下，共享前端使用 OIDC Access Token：
 
@@ -194,6 +196,7 @@ HTTP 状态码：
 | 方法 | 路径 | 功能 |
 | --- | --- | --- |
 | `GET` | `/health` | Liveness，始终不要求 token |
+| `GET` | `/api/v1/gateway/auth-config` | 网关公开登录配置，不要求 token |
 | `GET` | `/api/v1/health` | Readiness，矿工和 GOST client 均运行时返回 200 |
 | `GET` | `/api/v1/status` | 查询服务状态 |
 | `GET` | `/api/v1/diagnostics/nvidia-smi` | 执行 `nvidia-smi` |

@@ -28,6 +28,7 @@ algorithms = ["RS256"]
 roles_claim = "groups"
 required_roles = []
 authorized_party = ""
+scope = "openid profile email"
 
 [api.gateway]
 url = ""

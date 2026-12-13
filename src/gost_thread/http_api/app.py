@@ -1005,6 +1005,36 @@ def create_app(
             dependencies=[Depends(_authenticate_gateway_machine)],
         )
 
+        @app.get(
+            "/api/v1/gateway/auth-config",
+            tags=["gateway"],
+        )
+        def gateway_auth_config(request: Request) -> JSONResponse:
+            settings = _state(request).settings
+            if (
+                settings.gateway_url is None
+                or settings.oidc_issuer is None
+                or settings.oidc_audience is None
+                or settings.oidc_authorized_party is None
+            ):
+                raise HTTPException(
+                    status_code=503,
+                    detail="gateway OIDC configuration is incomplete",
+                )
+            return _ok(
+                request,
+                {
+                    "gateway_url": settings.gateway_url,
+                    "role": settings.role.value,
+                    "oidc": {
+                        "issuer": settings.oidc_issuer,
+                        "client_id": settings.oidc_authorized_party,
+                        "audience": settings.oidc_audience,
+                        "scope": settings.oidc_scope,
+                    },
+                },
+            )
+
         def _artifact_exception(exc: MinerInstallError) -> HTTPException:
             if isinstance(exc, (UnknownMinerError, MinerAssetError)):
                 status_code = 404

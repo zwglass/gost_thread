@@ -52,6 +52,7 @@ algorithms = ["RS256"]
 roles_claim = "groups"
 required_roles = ["gost-users"]
 authorized_party = "ai-platform-web"
+scope = "openid profile email"
 
 [api.gateway]
 url = "https://10.0.0.20:8766"
@@ -66,7 +67,19 @@ allow_node_http = false
 
 `jwks_url` 可省略，此时从
 `<issuer>/.well-known/openid-configuration` 获取。`required_roles` 表示任一
-角色匹配即可。
+角色匹配即可。`authorized_party` 是共享前端的 OIDC Client ID，`scope` 是
+浏览器发起 Authorization Code + PKCE 登录时请求的 Scope。
+
+共享前端只需要用户填写 Gateway 地址即可发现登录配置：
+
+```http
+GET /api/v1/gateway/auth-config
+```
+
+该接口不需要登录，返回 `gateway_url`、`role` 和 `oidc` 的 `issuer`、
+`client_id`、`audience`、`scope`。其中 `client_id` 来自
+`api.oidc.authorized_party`。若网关未配置完整的 `gateway_url`、OIDC
+Issuer/Audience 和前端 Client ID，接口返回 `503`。
 
 网关数据库默认使用 `PathLayout.state_dir / gateway.sqlite3`，由
 `src/gost_thread/base_utils/paths.py` 统一解析，不能在 TOML 中配置任意路径。
@@ -146,6 +159,7 @@ jwks_url = "https://192.168.3.224:8080/realms/ai-platform/protocol/openid-connec
 roles_claim = "realm_access.roles"
 required_roles = ["admin", "operator", "viewer"]
 authorized_party = "ai-platform-web"
+scope = "openid profile email"
 ```
 
 当前 Realm 的 `ai-platform-web` Client 已把 `ai-platform-api` 写入 Access Token

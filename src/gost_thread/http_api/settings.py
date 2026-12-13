@@ -18,6 +18,7 @@ DEFAULT_PORT: Final = 8765
 DEFAULT_API_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_CORS_ORIGINS: Final = ("*",)
 DEFAULT_OIDC_ALGORITHMS: Final = ("RS256",)
+DEFAULT_OIDC_SCOPE: Final = "openid profile email"
 DEFAULT_SIGNATURE_MAX_AGE_SECONDS: Final = 60.0
 
 
@@ -108,6 +109,7 @@ class APISettings:
     oidc_required_role: str | None = None
     oidc_required_roles: tuple[str, ...] = ()
     oidc_authorized_party: str | None = None
+    oidc_scope: str = DEFAULT_OIDC_SCOPE
     gateway_url: str | None = None
     gateway_enrollment_code: str | None = None
     gateway_advertised_endpoint: str | None = None
@@ -216,6 +218,10 @@ class APISettings:
                 "oidc_authorized_party",
                 self.oidc_authorized_party.strip() or None,
             )
+        selected_oidc_scope = " ".join(self.oidc_scope.split())
+        if not selected_oidc_scope:
+            raise ValueError("oidc_scope must not be empty")
+        object.__setattr__(self, "oidc_scope", selected_oidc_scope)
         if self.gateway_url is not None:
             object.__setattr__(
                 self,
@@ -334,6 +340,10 @@ class APISettings:
             oidc_authorized_party=values.get(
                 "GOST_THREAD_OIDC_AUTHORIZED_PARTY"
             ),
+            oidc_scope=values.get(
+                "GOST_THREAD_OIDC_SCOPE",
+                DEFAULT_OIDC_SCOPE,
+            ),
             gateway_url=values.get("GOST_THREAD_GATEWAY_URL"),
             gateway_enrollment_code=values.get(
                 "GOST_THREAD_GATEWAY_ENROLLMENT_CODE"
@@ -426,6 +436,7 @@ class APISettings:
             oidc_roles_claim=config.oidc.roles_claim,
             oidc_required_roles=config.oidc.required_roles,
             oidc_authorized_party=config.oidc.authorized_party,
+            oidc_scope=config.oidc.scope,
             gateway_url=(
                 node_auth.gateway_url
                 if role is APIRole.NODE and node_auth is not None

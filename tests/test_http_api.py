@@ -401,6 +401,9 @@ class APISettingsTests(unittest.TestCase):
                     "GOST_THREAD_OIDC_AUTHORIZED_PARTY": (
                         "ai-platform-web"
                     ),
+                    "GOST_THREAD_OIDC_SCOPE": (
+                        " openid   profile email "
+                    ),
                 },
             )
 
@@ -437,6 +440,10 @@ class APISettingsTests(unittest.TestCase):
         self.assertEqual(
             settings.oidc_authorized_party,
             "ai-platform-web",
+        )
+        self.assertEqual(
+            settings.oidc_scope,
+            "openid profile email",
         )
 
     def test_invalid_gateway_source_is_rejected(self) -> None:
