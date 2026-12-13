@@ -15,6 +15,19 @@
 用户、系统、配置、数据、缓存、运行时和 systemd 路径都必须通过对应的
 `PathLayout` 属性或方法解析。
 
+所有 `config.toml` 配置更新必须统一调用
+`src/gost_thread/base_apis/baseapi_config_update.py` 的 `update_config`。该入口
+负责调用 `PathLayout` 解析项目的 `configs/config.toml`、root 配置和用户配置，
+再调用 `src/gost_thread/base_utils/config_update.py` 的 `update`。底层
+`config_update` 只接收明确的 `project_config`、`root_config` 和 `user_config`
+路径，不得引用 `PathLayout`。
+
+项目的 `configs/config.toml` 是配置源文件；更新必须先在源文件完成迁移、默认值
+合并或字段修改，再复制到当前 root 或用户配置目录。`install`、`start`、
+`api serve` 等入口不得各自直接写入运行时 `config.toml`。`runtime.toml`、
+`node-auth.toml` 等生成状态或凭据文件不属于此配置源，继续使用其专用安全写入
+流程。
+
 ## 1. 当前基线
 
 项目目前包含以下主要入口：

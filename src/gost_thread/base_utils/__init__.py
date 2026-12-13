@@ -17,7 +17,9 @@ from .config_update import (
     MissingMigrationError,
     NewerConfigVersionError,
     UpdateStatus,
+    atomic_copy_file,
     migrate_user_config,
+    update,
 )
 from .paths import (
     APP_NAME,
@@ -53,5 +55,7 @@ __all__ = [
     "PathLayoutError",
     "PathOutsideRootError",
     "UpdateStatus",
+    "atomic_copy_file",
     "migrate_user_config",
+    "update",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from gost_thread.base_utils.config_update import (
     NewerConfigVersionError,
     UpdateStatus,
     migrate_user_config,
+    update,
 )
 
 
@@ -321,6 +323,121 @@ class ConfigUpdaterTests(unittest.TestCase):
 
         self.assertNotIn("secret", repr(summary))
         self.assertEqual(summary["status"], "created")
+
+    def test_updates_project_config_then_copies_runtime_config(self) -> None:
+        project_dir = self.root / "project"
+        project_config = project_dir / "configs/config.toml"
+        project_config.parent.mkdir(parents=True)
+        project_config.write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "app": {"worker_name": "project-source"},
+                    "api": {"role": "gateway"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        project_config.chmod(0o640)
+        runtime_config = self.root / "runtime/config.toml"
+        runtime_config.parent.mkdir()
+        runtime_config.write_text('schema_version = 1\n', encoding="utf-8")
+        root_config = self.root / "root/config.toml"
+        root_config.parent.mkdir()
+        root_config.write_text(
+            'schema_version = 1\n[app]\nrole = "server"\n',
+            encoding="utf-8",
+        )
+
+        result = update(
+            project_config=project_config,
+            root_config=root_config,
+            user_config=runtime_config,
+            target="user",
+            mutation=lambda document: {
+                **document,
+                "api": {
+                    **document["api"],
+                    "enrollment_code": "shared-" + "x" * 32,
+                },
+            },
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.status, UpdateStatus.UPDATED)
+        self.assertEqual(
+            tomllib.loads(runtime_config.read_text(encoding="utf-8"))["api"][
+                "role"
+            ],
+            "gateway",
+        )
+        self.assertEqual(
+            tomllib.loads(project_config.read_text(encoding="utf-8"))["api"][
+                "enrollment_code"
+            ],
+            "shared-" + "x" * 32,
+        )
+        self.assertEqual(
+            runtime_config.read_bytes(),
+            project_config.read_bytes(),
+        )
+        self.assertEqual(project_config.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(runtime_config.stat().st_mode & 0o777, 0o600)
+
+    def test_update_uses_runtime_config_when_project_source_is_missing(
+        self,
+    ) -> None:
+        runtime_config = self.root / "runtime/config.toml"
+        runtime_config.parent.mkdir()
+        runtime_config.write_text(
+            'schema_version = 1\n[app]\nrole = "client"\n',
+            encoding="utf-8",
+        )
+        root_config = self.root / "root/config.toml"
+
+        result = update(
+            project_config=self.root / "project/configs/config.toml",
+            root_config=root_config,
+            user_config=runtime_config,
+            target="user",
+            mutation=lambda document: {
+                **document,
+                "app": {"role": "server"},
+            },
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            tomllib.loads(runtime_config.read_text(encoding="utf-8"))["app"][
+                "role"
+            ],
+            "server",
+        )
+
+    def test_update_can_delegate_runtime_copy(self) -> None:
+        project_dir = self.root / "project"
+        project_config = project_dir / "configs/config.toml"
+        project_config.parent.mkdir(parents=True)
+        project_config.write_text(
+            'schema_version = 1\n[app]\nrole = "gateway"\n',
+            encoding="utf-8",
+        )
+        runtime_config = self.root / "runtime/config.toml"
+        root_config = self.root / "root/config.toml"
+        copies: list[tuple[Path, Path]] = []
+
+        update(
+            project_config=project_config,
+            root_config=root_config,
+            user_config=runtime_config,
+            target="user",
+            copy_file=lambda source, destination: copies.append(
+                (source, destination)
+            ),
+        )
+
+        self.assertEqual(copies, [(project_config, runtime_config)])
+        self.assertFalse(runtime_config.exists())
 
 
 if __name__ == "__main__":

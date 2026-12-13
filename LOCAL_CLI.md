@@ -71,10 +71,13 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 
 `config show` 默认遮蔽密码、钱包、relay 地址和敏感矿工参数。
 
-`api serve`、`miners install`、`miners update` 和 `miners start` 都会检查
-项目的 `configs/config.toml` 和 `configs/miners.toml`。对应源文件存在时，
-命令会先将它们强制复制到 `PathLayout.config_file` 和
-`PathLayout.miners_catalog_file`，再读取配置；已有目标内容会被覆盖。
+`install`、`services install`、`api serve`、`miners install`、
+`miners update` 和 `miners start` 都会检查项目的
+`configs/config.toml` 和 `configs/miners.toml`。对应源文件存在时，
+`config.toml` 会通过 `baseapi_config_update.update_config` 解析路径并调用
+`config_update.update`，先更新项目源文件，再复制到 `PathLayout.config_file`；
+`miners.toml` 随后复制到
+`PathLayout.miners_catalog_file`。已有目标内容会被覆盖。
 `config.toml` 的复制权限为 `0600`，`miners.toml` 的复制权限为 `0644`。
 对应源文件不存在时不会执行复制。
 
@@ -95,12 +98,13 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 
 当 `PathLayout.system()` 对应的 systemd unit 或配置目录已经存在时，
 `install`、`start`、`profiles use`、`miners install/update` 和
-`services install` 会把当前用户配置目录中最新的 `config.toml`、
-`miners.toml` 和存在的 `runtime.toml` 同步到 `PathLayout.system()` 的对应
-`config_file`、`miners_catalog_file` 和 `runtime_state_file`。同步通过
-`install` 原子替换文件，`config.toml` 和 `runtime.toml` 使用 `0600`，
-`miners.toml` 使用 `0644`；普通用户需要时自动调用 `sudo`。所有源路径和
-目标路径均由 `PathLayout` 提供。
+`services install` 会把配置同步到 `PathLayout.system()`。项目
+`configs/config.toml` 存在时，`baseapi_config_update.update_config` 先更新该
+项目源文件，再通过 `config_update.update` 和 `install` 原子复制到系统
+`config_file`；项目源不存在时可回退到当前用户配置目录的 `config.toml`。
+`miners.toml` 和存在的 `runtime.toml` 从当前用户配置目录同步。
+`config.toml` 和 `runtime.toml` 使用 `0600`，`miners.toml` 使用 `0644`；
+普通用户需要时自动调用 `sudo`。所有源路径和目标路径均由 `PathLayout` 提供。
 
 ## 前台运行
 

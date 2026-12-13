@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
+from unittest import mock
 
 from gost_thread.base_apis.baseapi_install_gost import (
     BaseApiInstallGost,
@@ -180,6 +181,29 @@ class BaseApiInstallGostTests(unittest.TestCase):
                 (self.config_dir / "miners.toml").stat().st_mode & 0o777,
                 0o644,
             )
+
+    def test_missing_config_is_installed_through_config_update(self) -> None:
+        installer = self.installer()
+
+        with mock.patch(
+            "gost_thread.base_apis.baseapi_install_gost.update_config",
+            return_value=mock.Mock(),
+        ) as update_config:
+            installed, preserved = installer.install_config_files()
+
+        self.assertEqual(
+            installed,
+            (
+                self.config_dir / "config.toml",
+                self.config_dir / "miners.toml",
+            ),
+        )
+        self.assertEqual(preserved, ())
+        update_config.assert_called_once_with(
+            installer.layout,
+            project_config=self.template_dir / "config.example.toml",
+            target_config=self.config_dir / "config.toml",
+        )
 
     def test_server_role_installs_units_and_enables_only_server(self) -> None:
         result = self.installer(role=GostRole.SERVER).install()

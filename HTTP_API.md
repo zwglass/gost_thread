@@ -65,9 +65,12 @@ uv run uvicorn gost_thread.http_api.asgi:app \
 `api serve` 不从命令行接收配置目录或配置文件路径。配置文件位置由
 `PathLayout.current()` 统一解析：root 进程读取 `/etc/gost-thread/config.toml`，
 普通用户进程读取当前平台的用户配置目录。启动前，它会像 `start` 一样检查项目
-`configs/config.toml` 和 `configs/miners.toml`；对应源文件存在时，先覆盖当前
-scope 的 `PathLayout.config_file` 和 `PathLayout.miners_catalog_file`，再读取
-配置。因此使用 `sudo` 时，项目配置会被复制到 `/etc/gost-thread`。
+`configs/config.toml` 和 `configs/miners.toml`。`config.toml` 统一通过
+`baseapi_config_update.update_config` 解析路径并调用 `config_update.update`，
+先更新项目的源配置，再复制到当前 scope 的
+`PathLayout.config_file`；`miners.toml` 随后复制到
+`PathLayout.miners_catalog_file`。因此使用 `sudo` 时，项目配置会同步到
+`/etc/gost-thread`。
 
 ## 2. 鉴权
 

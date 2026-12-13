@@ -19,6 +19,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
 
+from gost_thread.base_apis.baseapi_config_update import update_config
 from gost_thread.base_apis.baseapi_service_control import CommandRunner
 from gost_thread.base_apis.baseapi_status import (
     GOST_CLIENT_SERVICE,
@@ -278,6 +279,7 @@ class BaseApiInstallGost:
 
         environment = dict(os.environ if environ is None else environ)
         selected_layout = layout or PathLayout.current(environ=environment)
+        self.layout = selected_layout
         selected_project_dir = Path(
             project_dir
             if project_dir is not None
@@ -408,12 +410,22 @@ class BaseApiInstallGost:
         installed: list[Path] = []
         preserved: list[Path] = []
 
+        if self.toml_config_file.is_file():
+            preserved.append(self.toml_config_file)
+        else:
+            result = update_config(
+                self.layout,
+                project_config=self.toml_template_file,
+                target_config=self.toml_config_file,
+            )
+            if result is None:
+                raise GostConfigError(
+                    f"Missing TOML configuration template: "
+                    f"{self.toml_template_file}"
+                )
+            installed.append(self.toml_config_file)
+
         for source, destination, mode in (
-            (
-                self.toml_template_file,
-                self.toml_config_file,
-                0o600,
-            ),
             (
                 self.toml_miners_template_file,
                 self.toml_miners_file,

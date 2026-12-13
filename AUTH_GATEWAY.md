@@ -82,9 +82,11 @@ openssl rand -hex 32
 所有已配对节点都需要重新注册。`config.toml` 包含密钥，权限应保持 `0600`。
 
 `api.gateway.enrollment_code` 是共享引导密钥。网关启动时如果该值为空，会生成
-至少 32 字节的随机密钥、备份配置并原子写回 `config.toml`；如果已有非空值，
-网关不会修改它。共享引导密钥可以重复注册节点，节点与网关的长期认证仍使用
-每个节点独立的签名密钥。
+至少 32 字节的随机密钥，并通过 `baseapi_config_update.update_config` 调用
+`config_update.update`，先备份、原子写回项目 `configs/config.toml`，再复制到
+当前 root 或用户配置目录；如果已有非空值，网关不会修改它。源文件的权限和
+所有者会保留。这样可以避免下次启动复制空值后重新生成注册密钥。共享引导密钥
+可以重复注册节点，节点与网关的长期认证仍使用每个节点独立的签名密钥。
 
 `api.gateway.status_poll_seconds` 控制网关后台拉取节点状态的时间间隔，默认
 10 秒。

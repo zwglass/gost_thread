@@ -19,14 +19,15 @@ from pathlib import Path
 from typing import Any
 
 from gost_thread import __version__
+from gost_thread.base_apis.baseapi_config_update import update_config
+from gost_thread.base_apis.baseapi_gateway_bootstrap import (
+    ensure_gateway_enrollment_code,
+)
 from gost_thread.base_apis.baseapi_install_gost import (
     BaseApiInstallGost,
     GostInstallError,
     GostRole,
     install_gost,
-)
-from gost_thread.base_apis.baseapi_gateway_bootstrap import (
-    ensure_gateway_enrollment_code,
 )
 from gost_thread.base_apis.baseapi_install_miners import (
     BaseApiInstallMiners,
@@ -148,17 +149,14 @@ def _copy_start_file(
 
 
 def _copy_project_config_files(layout: PathLayout) -> None:
-    """Overwrite runtime TOML files from the project configuration directory."""
+    """Update project config, then synchronize runtime TOML configuration."""
 
-    for name, destination_file, mode in (
-        ("config.toml", layout.config_file, CONFIG_FILE_MODE),
-        ("miners.toml", layout.miners_catalog_file, 0o644),
-    ):
-        _copy_start_file(
-            source_file=layout.config_template_dir / name,
-            destination_file=destination_file,
-            mode=mode,
-        )
+    update_config(layout)
+    _copy_start_file(
+        source_file=layout.config_template_dir / "miners.toml",
+        destination_file=layout.miners_catalog_file,
+        mode=0o644,
+    )
 
 
 def _system_deployment_active(layout: PathLayout) -> bool:
@@ -209,51 +207,14 @@ def _sync_user_config_to_system(
     if not _system_deployment_active(target):
         return ()
 
-    entries = (
-        (source_layout.config_file, target.config_file, CONFIG_FILE_MODE),
-        (
-            source_layout.miners_catalog_file,
-            target.miners_catalog_file,
-            0o644,
-        ),
-        (
-            source_layout.runtime_state_file,
-            target.runtime_state_file,
-            CONFIG_FILE_MODE,
-        ),
-    )
-    existing = tuple(entry for entry in entries if entry[0].is_file())
-    if not existing:
-        return ()
-
     prefix = (
         ()
         if getattr(os, "geteuid", lambda: 1)() == 0
         else ("sudo",)
     )
-    commands = [
-        (
-            *prefix,
-            "install",
-            "-d",
-            "-m",
-            "0755",
-            str(target.config_dir),
-        ),
-        *(
-            (
-                *prefix,
-                "install",
-                "-m",
-                f"{mode:04o}",
-                str(source),
-                str(destination),
-            )
-            for source, destination, mode in existing
-        ),
-    ]
     runner = command_runner or _run_config_sync_command
-    for arguments in commands:
+
+    def run_sync(arguments: tuple[str, ...]) -> None:
         try:
             completed = runner(arguments, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
@@ -272,7 +233,69 @@ def _sync_user_config_to_system(
                 "Unable to synchronize system configuration"
                 f"{suffix}"
             )
-    return tuple(destination for _source, destination, _mode in existing)
+
+    run_sync(
+        (
+            *prefix,
+            "install",
+            "-d",
+            "-m",
+            "0755",
+            str(target.config_dir),
+        )
+    )
+    copied: list[Path] = []
+    project_config = source_layout.config_template_dir / "config.toml"
+    if project_config.is_file() or source_layout.config_file.is_file():
+
+        def copy_config(source: Path, destination: Path) -> None:
+            run_sync(
+                (
+                    *prefix,
+                    "install",
+                    "-m",
+                    f"{CONFIG_FILE_MODE:04o}",
+                    str(source),
+                    str(destination),
+                )
+            )
+
+        update_config(
+            source_layout,
+            target_layout=target,
+            copy_file=copy_config,
+        )
+        copied.append(target.config_file)
+
+    entries = tuple(
+        entry
+        for entry in (
+            (
+                source_layout.miners_catalog_file,
+                target.miners_catalog_file,
+                0o644,
+            ),
+            (
+                source_layout.runtime_state_file,
+                target.runtime_state_file,
+                CONFIG_FILE_MODE,
+            ),
+        )
+        if entry[0].is_file()
+    )
+    for source, destination, mode in entries:
+        run_sync(
+            (
+                *prefix,
+                "install",
+                "-m",
+                f"{mode:04o}",
+                str(source),
+                str(destination),
+            )
+        )
+        copied.append(destination)
+    return tuple(copied)
 
 
 def _runtime_file(args: argparse.Namespace | None = None) -> Path:
@@ -1332,6 +1355,7 @@ def _command_miners_stop(args: argparse.Namespace) -> int:
 
 def _command_services_install(args: argparse.Namespace) -> int:
     layout = _layout(args)
+    _copy_project_config_files(layout)
     result = install_gost(
         role=args.role,
         no_systemd=args.no_systemd,
@@ -1492,9 +1516,9 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     config_file = path_layout.config_file
     config = load_app_config(config_file)
     if config.api.role == "gateway" and not config.api.gateway.enrollment_code.strip():
-        ensure_gateway_enrollment_code(
-            config_file=config_file,
-            backup_dir=path_layout.backups_dir,
+        update_config(
+            path_layout,
+            mutation=ensure_gateway_enrollment_code,
         )
         config = load_app_config(config_file)
     api_config = config.api

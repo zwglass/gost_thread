@@ -1,18 +1,22 @@
-"""Versioned configuration migration and default-value updates.
+"""Versioned project configuration updates and runtime synchronization.
 
-All file access is delegated to an injected :class:`ConfigStore`.  This module
-does not resolve, create, read, or write configuration paths itself.
+``ConfigUpdater`` handles one injected store. The top-level :func:`update`
+updates the project ``configs/config.toml`` first, then copies the result to
+the active root or user configuration scope.
 """
 
 from __future__ import annotations
 
 import copy
+import os
+import stat
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, time
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from .config_store import (
     ConfigDocument,
@@ -25,6 +29,9 @@ APP_CONFIG_VERSION: Final = 1
 CONFIG_VERSION_KEY: Final = "schema_version"
 
 ConfigMigration = Callable[[ConfigDocument], Mapping[str, Any]]
+ConfigMutation = Callable[[ConfigDocument], Mapping[str, Any] | None]
+ConfigFileCopier = Callable[[Path, Path], None]
+ConfigTarget = Literal["auto", "root", "user"]
 
 
 class InvalidConfigVersionError(ConfigUpdateError):
@@ -140,6 +147,7 @@ class ConfigUpdater:
         *,
         create_if_missing: bool = True,
         dry_run: bool = False,
+        mutate: ConfigMutation | None = None,
     ) -> ConfigUpdateResult:
         """Migrate and persist the configuration when its content changes."""
 
@@ -190,7 +198,12 @@ class ConfigUpdater:
             )
 
         document, added_paths = _merge_defaults(document, self.defaults)
+        if mutate is not None:
+            mutated = mutate(copy.deepcopy(document))
+            if mutated is not None:
+                document = _copy_document(mutated, "configuration mutation")
         document[self.version_key] = self.target_version
+        _validate_toml_document(document, "configuration")
         changed = document != original
 
         if not changed:
@@ -251,6 +264,121 @@ def migrate_user_config(
         create_if_missing=create_if_missing,
         dry_run=dry_run,
     )
+
+
+def update(
+    *,
+    project_config: str | Path,
+    root_config: str | Path,
+    user_config: str | Path,
+    target: ConfigTarget = "auto",
+    defaults: Mapping[str, Any] | None = None,
+    migrations: Mapping[int, MigrationStep | ConfigMigration] | None = None,
+    mutation: ConfigMutation | None = None,
+    backup_dir: str | Path | None = None,
+    copy_file: ConfigFileCopier | None = None,
+    create_if_missing: bool = False,
+    dry_run: bool = False,
+) -> ConfigUpdateResult | None:
+    """Update one project config, then copy it to a root or user config.
+
+    ``configs/config.toml`` is the source of truth when it exists. If it is
+    absent, the selected existing root/user ``config.toml`` may be updated in
+    place. With ``target="auto"``, root processes select ``root_config`` and
+    other processes select ``user_config``.
+    """
+
+    project_path = Path(project_config)
+    root_path = Path(root_config)
+    user_path = Path(user_config)
+    if target == "root":
+        target_config = root_path
+    elif target == "user":
+        target_config = user_path
+    elif target == "auto":
+        target_config = (
+            root_path
+            if getattr(os, "geteuid", lambda: 1)() == 0
+            else user_path
+        )
+    else:
+        raise ConfigUpdateError(
+            f"target must be 'auto', 'root', or 'user': {target!r}"
+        )
+    source_config = (
+        project_path if project_path.is_file() else target_config
+    )
+    if not source_config.is_file():
+        return None
+
+    selected_defaults = (
+        {"schema_version": APP_CONFIG_VERSION}
+        if defaults is None
+        else defaults
+    )
+    updater = ConfigUpdater(
+        ConfigStore(
+            config_file=source_config,
+            backup_dir=(
+                Path(backup_dir)
+                if backup_dir is not None
+                else source_config.parent / ".backups"
+            ),
+        ),
+        selected_defaults,
+        migrations=migrations,
+    )
+    metadata = source_config.stat()
+    result = updater.update(
+        create_if_missing=create_if_missing,
+        dry_run=dry_run,
+        mutate=mutation,
+    )
+    if result.changed and not dry_run:
+        _restore_file_metadata(source_config, metadata)
+
+    if source_config != target_config and not dry_run:
+        if copy_file is None:
+            atomic_copy_file(source_config, target_config, mode=0o600)
+        else:
+            copy_file(source_config, target_config)
+    return result
+
+
+def atomic_copy_file(source: Path, destination: Path, *, mode: int) -> None:
+    """Atomically copy one configuration file with an explicit mode."""
+
+    source = Path(source)
+    destination = Path(destination)
+    if source.resolve() == destination.resolve():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary_path: Path | None = None
+    try:
+        content = source.read_bytes()
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            os.fchmod(temporary.fileno(), mode)
+        os.replace(temporary_path, destination)
+    except OSError:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def _restore_file_metadata(path: Path, metadata: os.stat_result) -> None:
+    os.chmod(path, stat.S_IMODE(metadata.st_mode))
+    if hasattr(os, "chown") and getattr(os, "geteuid", lambda: 1)() == 0:
+        os.chown(path, metadata.st_uid, metadata.st_gid)
 
 
 def _merge_defaults(

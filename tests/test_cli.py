@@ -526,6 +526,62 @@ class CliTests(unittest.TestCase):
             timeout=30.0,
         )
 
+    def test_services_install_updates_project_config_before_install(
+        self,
+    ) -> None:
+        project_dir = self.root / "project"
+        config_source = project_dir / "configs/config.toml"
+        config_source.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            config_source,
+        )
+        document = tomllib.loads(config_source.read_text(encoding="utf-8"))
+        document["app"]["worker_name"] = "project-source"
+        config_source.write_text(
+            tomli_w.dumps(document),
+            encoding="utf-8",
+        )
+        config_destination = self.config_dir / "config.toml"
+        expected = GostInstallResult(
+            status=GostInstallStatus.CONFIG_ONLY,
+            role=GostRole.CLIENT,
+            gost_bin=self.root / "bin/gost",
+            config_dir=self.config_dir.resolve(),
+        )
+
+        def install(**_kwargs: object) -> GostInstallResult:
+            self.assertEqual(
+                config_destination.read_bytes(),
+                config_source.read_bytes(),
+            )
+            return expected
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch(
+                "gost_thread.cli.install_gost",
+                side_effect=install,
+            ),
+        ):
+            code, _stdout, stderr = run_cli(
+                "services",
+                "install",
+                "--role",
+                "client",
+                "--no-systemd",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+
     def test_profile_use_json_does_not_expose_miner_arguments(self) -> None:
         result = ProfileSwitchResult(
             pool="luckypool",
@@ -841,6 +897,79 @@ class CliTests(unittest.TestCase):
             log_level="debug",
             access_log=False,
         )
+
+    def test_api_serve_persists_generated_enrollment_code_in_project(
+        self,
+    ) -> None:
+        project_dir = self.root / "project"
+        project_config = project_dir / "configs/config.toml"
+        project_config.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            project_config,
+        )
+        document = tomllib.loads(project_config.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "127.0.0.1",
+                "port": 9876,
+                "role": "gateway",
+                "cors_origins": ["https://app.example"],
+                "api_token": "",
+            }
+        )
+        document["api"]["oidc"].update(
+            {
+                "issuer": "https://id.example.com/realms/main",
+                "audience": "gost-thread-gateway",
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "enrollment_code": "",
+                "signing_key": "x" * 32,
+                "allowed_node_hosts": ["10.0.0.21"],
+            }
+        )
+        project_config.write_text(
+            tomli_w.dumps(document),
+            encoding="utf-8",
+        )
+        project_config.chmod(0o640)
+        destination = self.config_dir / "config.toml"
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch("uvicorn.run"),
+            mock.patch("gost_thread.http_api.create_app"),
+        ):
+            first_code, _stdout, first_stderr = run_cli("api", "serve")
+            generated = tomllib.loads(
+                project_config.read_text(encoding="utf-8")
+            )["api"]["gateway"]["enrollment_code"]
+            second_code, _stdout, second_stderr = run_cli("api", "serve")
+
+        persisted = tomllib.loads(destination.read_text(encoding="utf-8"))
+        project_persisted = tomllib.loads(
+            project_config.read_text(encoding="utf-8")
+        )
+        self.assertEqual(first_code, 0)
+        self.assertEqual(first_stderr, "")
+        self.assertEqual(second_code, 0)
+        self.assertEqual(second_stderr, "")
+        self.assertGreaterEqual(len(generated), 32)
+        self.assertEqual(
+            persisted["api"]["gateway"]["enrollment_code"],
+            generated,
+        )
+        self.assertEqual(
+            project_persisted["api"]["gateway"]["enrollment_code"],
+            generated,
+        )
+        self.assertEqual(project_config.stat().st_mode & 0o777, 0o640)
 
     def test_api_serve_cli_options_override_config_file(self) -> None:
         config_path = self.config_dir / "config.toml"
