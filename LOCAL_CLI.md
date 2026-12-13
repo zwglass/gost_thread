@@ -262,6 +262,9 @@ uv run gost-thread miners install srbminer onezerominer
 
 # 安装缺失矿工，并更新已经安装的 GitHub 矿工
 uv run gost-thread miners install --all --update
+
+# root 用户安装缺失矿工 (建议使用root用户升级)
+sudo .venv/bin/gost-thread install --all --update
 ```
 
 显式更新：
@@ -281,7 +284,7 @@ sudo .venv/bin/gost-thread install
 
 ```bash
 uv run gost-thread start
-uv run gost-thread start --pool peryn --miner onezerominer
+uv run gost-thread start --pool peryn --miner onezerominer --timeout 60
 uv run gost-thread start \
   --pool peryn \
   --miner onezerominer \
