@@ -645,6 +645,75 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("unrecognized arguments", stderr.getvalue())
 
+    def test_api_serve_copies_project_configs_before_loading(self) -> None:
+        project_dir = self.root / "project"
+        config_source = project_dir / "configs/config.toml"
+        config_source.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            config_source,
+        )
+        document = tomllib.loads(config_source.read_text(encoding="utf-8"))
+        document["api"].update(
+            {
+                "host": "127.0.0.1",
+                "port": 9876,
+            }
+        )
+        config_source.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        miners_source = project_dir / "configs/miners.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/miners.example.toml",
+            miners_source,
+        )
+        miners_source.write_text(
+            miners_source.read_text(encoding="utf-8") + "\n# project source\n",
+            encoding="utf-8",
+        )
+
+        config_destination = self.config_dir / "config.toml"
+        miners_destination = self.config_dir / "miners.toml"
+        self.assertNotEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+        self.assertNotEqual(
+            miners_destination.read_bytes(),
+            miners_source.read_bytes(),
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch("uvicorn.run") as uvicorn_run,
+            mock.patch("gost_thread.http_api.create_app") as create_app,
+        ):
+            code, _stdout, stderr = run_cli("api", "serve")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            config_destination.read_bytes(),
+            config_source.read_bytes(),
+        )
+        self.assertEqual(
+            miners_destination.read_bytes(),
+            miners_source.read_bytes(),
+        )
+        self.assertEqual(config_destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(miners_destination.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(create_app.call_args.args[0].role.value, "standalone")
+        uvicorn_run.assert_called_once_with(
+            create_app.return_value,
+            host="127.0.0.1",
+            port=9876,
+            log_level="info",
+            access_log=True,
+        )
+
     def test_path_options_are_not_public_cli_interface(self) -> None:
         cases = (
             ("status", "--scope", "system"),

@@ -1488,6 +1488,7 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     from gost_thread.http_api.settings import APIRole
 
     path_layout = _layout(args)
+    _copy_project_config_files(path_layout)
     config_file = path_layout.config_file
     config = load_app_config(config_file)
     if config.api.role == "gateway" and not config.api.gateway.enrollment_code.strip():
