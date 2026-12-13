@@ -273,6 +273,41 @@ RP-Initiated Logout。`logout_url` 不为空时，前端可跳转到该地址完
 对于部署在 `192.168.3.224` 的 `ai-platform` Realm，可以使用 Keycloak 原生
 `realm_access.roles` 声明，不需要额外把角色映射到 `groups`：
 
+*** 需要把caddy证书复制到 /etc/gost-thread/tls/caddy-root.crt 和设置证书文件权限***
+
+```
+# Caddy 根证书需要从 Caddy 数据卷导出：
+
+cd /programs/local_keycloak
+docker compose cp \
+  caddy:/data/caddy/pki/authorities/local/root.crt \
+  /tmp/caddy-root.crt
+
+# 然后复制到 Gateway：
+sudo cp /tmp/caddy-root.crt /etc/gost-thread/tls/caddy-root.crt
+
+# 设置证书文件正确权限
+sudo chmod 0711 /etc/gost-thread
+sudo chmod 0711 /etc/gost-thread/tls
+sudo chmod 0644 /etc/gost-thread/tls/caddy-root.crt
+
+# 给局域网 IP 生成服务器证书：
+sudo openssl req -x509 -nodes -newkey rsa:2048 -sha256 -days 365 \
+  -keyout /etc/gost-thread/tls/gateway.key \
+  -out /etc/gost-thread/tls/gateway.crt \
+  -subj "/CN=192.168.3.224" \
+  -addext "subjectAltName=IP:192.168.3.224"
+
+sudo chmod 600 /etc/gost-thread/tls/gateway.key
+sudo chmod 644 /etc/gost-thread/tls/gateway.crt
+
+# 测试
+curl \
+  --noproxy '*' \
+  --cacert /etc/gost-thread/tls/caddy-root.crt \
+  -v https://192.168.3.224:8080/realms/ai-platform/.well-known/openid-configuration
+```
+
 ```toml
 [api]
 role = "gateway"
@@ -280,6 +315,7 @@ cors_origins = ["https://192.168.3.224:5173"]
 cors_allow_credentials = true
 
 [api.oidc]
+ca_bundle = "/etc/gost-thread/tls/caddy-root.crt"
 issuer = "https://192.168.3.224:8080/realms/ai-platform"
 audience = "ai-platform-api"
 jwks_url = "https://192.168.3.224:8080/realms/ai-platform/protocol/openid-connect/certs"
