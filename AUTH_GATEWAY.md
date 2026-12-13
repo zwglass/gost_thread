@@ -8,8 +8,11 @@
 
 ```text
 共享前端
-  └─ OIDC Access Token
-       └─ API 网关：验证用户并代理共享节点
+  └─ HttpOnly Gateway Session Cookie
+       └─ API 网关
+            ├─ 完成 OIDC Authorization Code + PKCE
+            ├─ 在服务端保存 Access/Refresh Token
+            ├─ 验证用户并代理共享节点
             ├─ 每节点独立签名 ──→ 节点 A
             ├─ 每节点独立签名 ──→ 节点 B
             └─ 每节点独立签名 ──→ 节点 C
@@ -18,11 +21,12 @@
 角色：
 
 - `standalone`：兼容原有单机部署，静态 Bearer Token 可远程使用。
-- `gateway`：验证 OIDC 用户、保存用户和节点、代理节点请求。
+- `gateway`：作为 OIDC BFF 登录、维护 Cookie 会话、保存用户和节点、代理请求。
 - `node`：只接受本机应急 Token 或网关签名请求。
 
-OIDC 登录由共享前端使用 Authorization Code + PKCE 完成，网关作为 OIDC
-Resource Server 验证 Access Token。网关不接收用户密码，也不签发 OIDC Token。
+OIDC 登录由网关使用 Authorization Code + PKCE 完成。授权码交换、Token 刷新
+和 Token 存储都在网关服务端执行；浏览器只持有不透明的 HttpOnly Session
+Cookie，不接触 Access Token、Refresh Token 或 ID Token。
 
 所有通过网关 OIDC 校验的用户拥有相同权限，可以查看、代理访问和撤销该网关
 验证的全部节点 IP。`owner_user_id` 仍会记录，但只用于来源和审计，不参与
@@ -43,6 +47,7 @@ use_sudo = false
 timeout = 60
 signature_max_age = 60
 cors_origins = ["https://app.example.com"]
+cors_allow_credentials = true
 
 [api.oidc]
 issuer = "https://id.example.com/realms/main"
@@ -53,6 +58,11 @@ roles_claim = "groups"
 required_roles = ["gost-users"]
 authorized_party = "ai-platform-web"
 scope = "openid profile email"
+client_id = "ai-platform-web"
+client_secret = ""
+redirect_uri = "https://10.0.0.20:8766/api/v1/gateway/callback"
+post_logout_redirect_uri = "https://app.example.com/"
+token_endpoint_auth_method = "none"
 
 [api.gateway]
 url = "https://10.0.0.20:8766"
@@ -63,12 +73,32 @@ signing_key = "<至少 32 字节随机主密钥>"
 allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
 allowed_gateway_sources = []
 allow_node_http = false
+
+[api.gateway.session]
+cookie_name = "__Host-gost_session"
+cookie_secure = true
+cookie_same_site = "none"
+cookie_domain = ""
+cookie_path = "/"
+ttl_seconds = 28800
+idle_ttl_seconds = 3600
+refresh_leeway_seconds = 60
+encryption_key = "<独立且至少 32 字节的随机密钥>"
 ```
 
 `jwks_url` 可省略，此时从
 `<issuer>/.well-known/openid-configuration` 获取。`required_roles` 表示任一
-角色匹配即可。`authorized_party` 是共享前端的 OIDC Client ID，`scope` 是
-浏览器发起 Authorization Code + PKCE 登录时请求的 Scope。
+角色匹配即可。`client_id` 是网关向 IdP 发起登录和 Token 交换时使用的 OIDC
+Client；`authorized_party` 是 Access Token 允许的 `azp`。两者应保持一致，或者
+明确配置为同一套 Gateway 客户端。`scope` 必须包含 `openid`；需要长期刷新时，
+根据 IdP 策略加入 `offline_access` 或确保 IdP 为 Code Flow 签发 Refresh Token。
+
+`redirect_uri` 必须与 IdP Client 中登记的地址完全一致。公共客户端使用 PKCE，
+`token_endpoint_auth_method = "none"`；Confidential Client 可设置为
+`client_secret_basic` 或 `client_secret_post`，并配置 `client_secret`。
+
+Session Cookie 默认使用 `__Host-gost_session`，因此必须满足 Secure、Path=/ 且
+不设置 Domain。跨站前端使用 `SameSite=None` 时还必须启用 HTTPS。
 
 共享前端只需要用户填写 Gateway 地址即可发现登录配置：
 
@@ -78,8 +108,18 @@ GET /api/v1/gateway/auth-config
 
 该接口不需要登录，返回 `gateway_url`、`role` 和 `oidc` 的 `issuer`、
 `client_id`、`audience`、`scope`。其中 `client_id` 来自
-`api.oidc.authorized_party`。若网关未配置完整的 `gateway_url`、OIDC
+`api.oidc.client_id`。若网关未配置完整的 `gateway_url`、OIDC
 Issuer/Audience 和前端 Client ID，接口返回 `503`。
+
+共享前端随后直接跳转到：
+
+```http
+GET /api/v1/gateway/login?return_to=/nodes
+```
+
+Gateway 会跳转到 IdP。callback 成功后，Gateway 设置 Session Cookie 和
+CSRF Cookie，并跳回 `return_to`。`return_to` 只允许站内相对路径或
+`api.cors_origins` 中的来源。
 
 网关数据库默认使用 `PathLayout.state_dir / gateway.sqlite3`，由
 `src/gost_thread/base_utils/paths.py` 统一解析，不能在 TOML 中配置任意路径。
@@ -90,6 +130,10 @@ root 进程使用系统级状态目录；普通用户进程使用用户状态目
 ```bash
 openssl rand -hex 32
 ```
+
+`api.gateway.session.encryption_key` 用于加密数据库中的 Access/Refresh Token
+和登录事务中的 PKCE Verifier。它与节点签名密钥相互独立；至少使用 32 字节
+随机值，并与 `config.toml` 一起保持 `0600` 权限。
 
 `api.gateway.signing_key` 用于派生每个节点的独立密钥，必须稳定保存。更换后，
 所有已配对节点都需要重新注册。`config.toml` 包含密钥，权限应保持 `0600`。
@@ -121,15 +165,48 @@ sudo .venv/bin/gost-thread api serve
 `api.api_token`。如果仍设置静态 Token，它只接受直接 loopback 请求，
 并拒绝带有 `X-Forwarded-For`/`X-Real-IP` 的请求。
 
-## 3. OIDC Token 要求
+## 3. OIDC 与 Cookie 会话
 
-共享前端向 OIDC IdP 请求 Access Token，调用网关时发送：
+登录和会话流程：
 
-```http
-Authorization: Bearer <Access Token>
+```text
+浏览器 → GET /api/v1/gateway/login
+Gateway → 302 IdP，携带 state/nonce/PKCE challenge
+IdP → GET /api/v1/gateway/callback?code=...&state=...
+Gateway → 校验 state/PKCE/nonce，交换 Token
+Gateway → Set-Cookie Session + CSRF，303 回共享前端
+浏览器 → 后续 API 请求自动携带 Cookie
+Gateway → 接近过期时使用 Refresh Token 自动续期
 ```
 
-网关验证：
+会话接口：
+
+```text
+GET  /api/v1/gateway/session
+POST /api/v1/gateway/session/refresh
+POST /api/v1/gateway/logout
+```
+
+`session` 返回用户身份和 CSRF Token；业务请求只使用 Cookie，不再把
+Access Token 发给浏览器。Cookie 认证的 `POST/PUT/PATCH/DELETE` 还必须携带：
+
+```http
+X-CSRF-Token: <session.data.csrf_token>
+Origin: https://app.example.com
+```
+
+前端 `fetch` 必须启用凭证：
+
+```js
+fetch(`${gatewayUrl}/api/v1/gateway/session`, {
+  credentials: "include"
+})
+```
+
+`logout` 会立即撤销本地 Session，并可选调用 IdP Token Revocation 和
+RP-Initiated Logout。`logout_url` 不为空时，前端可跳转到该地址完成联合退出。
+
+网关验证 Access Token 和 ID Token：
 
 - JWT 签名和允许的算法
 - `iss` 等于 `api.oidc.issuer`
@@ -138,6 +215,8 @@ Authorization: Bearer <Access Token>
 - `sub` 存在
 - 配置了 `api.oidc.required_roles` 时，角色 Claim 必须包含至少一个允许角色
 - 配置了 `api.oidc.authorized_party` 时，`azp` 必须与该客户端 ID 一致
+- ID Token 的 issuer、audience、签名和 nonce 必须匹配
+- Role Claim 在每次刷新后重新校验
 
 网关接受 OIDC 用户后，用户会看到并操作该网关验证的全部节点。因此应通过
 `api.oidc.required_roles` 限定允许进入网关的用户。
@@ -151,6 +230,7 @@ Authorization: Bearer <Access Token>
 [api]
 role = "gateway"
 cors_origins = ["https://192.168.3.224:5173"]
+cors_allow_credentials = true
 
 [api.oidc]
 issuer = "https://192.168.3.224:8080/realms/ai-platform"
@@ -160,6 +240,10 @@ roles_claim = "realm_access.roles"
 required_roles = ["admin", "operator", "viewer"]
 authorized_party = "ai-platform-web"
 scope = "openid profile email"
+client_id = "ai-platform-web"
+redirect_uri = "https://192.168.3.224:8766/api/v1/gateway/callback"
+post_logout_redirect_uri = "https://192.168.3.224:5173/"
+token_endpoint_auth_method = "none"
 ```
 
 当前 Realm 的 `ai-platform-web` Client 已把 `ai-platform-api` 写入 Access Token
@@ -184,7 +268,8 @@ OIDC 用户具有相同节点访问权限。
 
 ```http
 POST /api/v1/gateway/enrollment-codes
-Authorization: Bearer <Access Token>
+Origin: https://app.example.com
+X-CSRF-Token: <CSRF Token>
 Content-Type: application/json
 ```
 
@@ -280,6 +365,12 @@ HTTPS。
 
 ```text
 GET    /api/v1/gateway/me
+GET    /api/v1/gateway/auth-config
+GET    /api/v1/gateway/login
+GET    /api/v1/gateway/callback
+GET    /api/v1/gateway/session
+POST   /api/v1/gateway/session/refresh
+POST   /api/v1/gateway/logout
 GET    /api/v1/gateway/nodes
 GET    /api/v1/gateway/miner-statuses
 GET    /api/v1/gateway/nodes/{node_id}/status
@@ -299,21 +390,20 @@ DELETE /api/v1/gateway/nodes/{node_id}
 
 ```http
 GET /api/v1/gateway/miner-statuses
-Authorization: Bearer <Access Token>
 ```
 
 也可以立即刷新一个节点：
 
 ```http
 GET /api/v1/gateway/nodes/<node_id>/status
-Authorization: Bearer <Access Token>
 ```
 
 前端启动矿工：
 
 ```http
 POST /api/v1/gateway/nodes/<node_id>/miners/start
-Authorization: Bearer <Access Token>
+Origin: https://app.example.com
+X-CSRF-Token: <CSRF Token>
 Content-Type: application/json
 
 {"pool": "peryn", "miner": "onezerominer"}
@@ -345,7 +435,6 @@ miner Release 和制品接口不使用 OIDC，而是使用已注册节点身份�
 
 ```http
 GET /api/v1/auth/verified-ips
-Authorization: Bearer <Access Token>
 ```
 
 返回示例：
@@ -420,6 +509,11 @@ X-GOST-Gateway-Signature
 ## 9. 安全要求
 
 - 共享前端和网关必须使用 HTTPS。
+- 浏览器只接收 HttpOnly Session Cookie，不接收 OIDC Token。
+- 正式 Session Cookie 使用 `Secure`、HttpOnly 和经过配置的 SameSite。
+- CSRF Cookie 必须可被同源前端读取，业务变更请求必须提交对应 Header。
+- 跨域请求必须使用明确 Origin、`allow_credentials=true` 和
+  `credentials: "include"`；不能与通配符 Origin 同时使用。
 - 网关到节点生产环境必须使用 HTTPS；`ALLOW_NODE_HTTP=1` 只用于隔离开发网络。
 - CORS 必须设置明确的共享前端来源，不能使用 `*`。
 - OIDC Audience 必须专用于网关 API，不要复用其他应用的 Audience。

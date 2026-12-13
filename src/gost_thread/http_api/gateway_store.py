@@ -79,6 +79,35 @@ class NodeStatusSnapshot:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class OIDCLoginTransaction:
+    transaction_hash: str
+    state_hash: str
+    nonce: str
+    code_verifier_encrypted: str
+    redirect_uri: str
+    return_to: str | None
+    created_at: str
+    expires_at: str
+    consumed_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewaySessionRecord:
+    id_hash: str
+    user: UserRecord
+    access_token_encrypted: str
+    refresh_token_encrypted: str | None
+    id_token_encrypted: str | None
+    access_expires_at: str
+    session_expires_at: str
+    idle_expires_at: str
+    refresh_generation: int
+    created_at: str
+    last_seen_at: str
+    revoked_at: str | None
+
+
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -133,6 +162,42 @@ CREATE TABLE IF NOT EXISTS node_status_snapshots (
     payload_json TEXT NOT NULL,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS oidc_login_transactions (
+    transaction_hash TEXT PRIMARY KEY,
+    state_hash TEXT NOT NULL UNIQUE,
+    nonce TEXT NOT NULL,
+    code_verifier_encrypted TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    return_to TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS oidc_login_transactions_expiry_idx
+    ON oidc_login_transactions(expires_at);
+
+CREATE TABLE IF NOT EXISTS gateway_sessions (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    access_token_encrypted TEXT NOT NULL,
+    refresh_token_encrypted TEXT,
+    id_token_encrypted TEXT,
+    access_expires_at TEXT NOT NULL,
+    session_expires_at TEXT NOT NULL,
+    idle_expires_at TEXT NOT NULL,
+    refresh_generation INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS gateway_sessions_user_idx
+    ON gateway_sessions(user_id, created_at);
+
+CREATE INDEX IF NOT EXISTS gateway_sessions_expiry_idx
+    ON gateway_sessions(session_expires_at, idle_expires_at);
 """
 
 
@@ -260,6 +325,268 @@ class GatewayStore:
                 ),
             )
         return code, expires
+
+    def create_login_transaction(
+        self,
+        *,
+        transaction_hash: str,
+        state_hash: str,
+        nonce: str,
+        code_verifier_encrypted: str,
+        redirect_uri: str,
+        return_to: str | None,
+        lifetime_seconds: int,
+    ) -> datetime:
+        if lifetime_seconds <= 0:
+            raise ValueError("login transaction lifetime must be positive")
+        created = _utc_now()
+        expires = created + timedelta(seconds=lifetime_seconds)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO oidc_login_transactions (
+                    transaction_hash, state_hash, nonce,
+                    code_verifier_encrypted, redirect_uri, return_to,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transaction_hash,
+                    state_hash,
+                    nonce,
+                    code_verifier_encrypted,
+                    redirect_uri,
+                    return_to,
+                    _timestamp(created),
+                    _timestamp(expires),
+                ),
+            )
+        return expires
+
+    def consume_login_transaction(
+        self,
+        *,
+        transaction_hash: str,
+        state_hash: str,
+    ) -> OIDCLoginTransaction:
+        now = _utc_now()
+        now_text = _timestamp(now)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT transaction_hash, state_hash, nonce,
+                       code_verifier_encrypted, redirect_uri, return_to,
+                       created_at, expires_at, consumed_at
+                FROM oidc_login_transactions
+                WHERE transaction_hash = ?
+                """,
+                (transaction_hash,),
+            ).fetchone()
+            if row is None:
+                raise GatewayStoreError("login transaction does not exist")
+            if not secrets.compare_digest(str(row["state_hash"]), state_hash):
+                raise GatewayStoreError("OIDC state does not match")
+            if row["consumed_at"] is not None:
+                raise GatewayStoreError("login transaction was already used")
+            if datetime.fromisoformat(str(row["expires_at"])) <= now:
+                raise GatewayStoreError("login transaction has expired")
+            connection.execute(
+                """
+                UPDATE oidc_login_transactions
+                SET consumed_at = ?
+                WHERE transaction_hash = ? AND consumed_at IS NULL
+                """,
+                (now_text, transaction_hash),
+            )
+        return self._login_transaction_record(row)
+
+    def create_session(
+        self,
+        *,
+        id_hash: str,
+        user_id: int,
+        access_token_encrypted: str,
+        refresh_token_encrypted: str | None,
+        id_token_encrypted: str | None,
+        access_expires_at: str,
+        session_expires_at: str,
+        idle_expires_at: str,
+    ) -> GatewaySessionRecord:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO gateway_sessions (
+                    id_hash, user_id, access_token_encrypted,
+                    refresh_token_encrypted, id_token_encrypted,
+                    access_expires_at, session_expires_at,
+                    idle_expires_at, refresh_generation,
+                    created_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    id_hash,
+                    user_id,
+                    access_token_encrypted,
+                    refresh_token_encrypted,
+                    id_token_encrypted,
+                    access_expires_at,
+                    session_expires_at,
+                    idle_expires_at,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_session(id_hash)
+
+    def get_session(self, id_hash: str) -> GatewaySessionRecord:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT s.id_hash, s.user_id,
+                       u.id AS id,
+                       s.access_token_encrypted,
+                       s.refresh_token_encrypted,
+                       s.id_token_encrypted,
+                       s.access_expires_at,
+                       s.session_expires_at,
+                       s.idle_expires_at,
+                       s.refresh_generation,
+                       s.created_at, s.last_seen_at, s.revoked_at,
+                       u.issuer, u.subject, u.display_name, u.roles_json
+                FROM gateway_sessions AS s
+                JOIN users AS u ON u.id = s.user_id
+                WHERE s.id_hash = ?
+                """,
+                (id_hash,),
+            ).fetchone()
+        if row is None:
+            raise GatewayStoreError("gateway session does not exist")
+        user = self._user_record(row)
+        return GatewaySessionRecord(
+            id_hash=str(row["id_hash"]),
+            user=user,
+            access_token_encrypted=str(row["access_token_encrypted"]),
+            refresh_token_encrypted=(
+                str(row["refresh_token_encrypted"])
+                if row["refresh_token_encrypted"] is not None
+                else None
+            ),
+            id_token_encrypted=(
+                str(row["id_token_encrypted"])
+                if row["id_token_encrypted"] is not None
+                else None
+            ),
+            access_expires_at=str(row["access_expires_at"]),
+            session_expires_at=str(row["session_expires_at"]),
+            idle_expires_at=str(row["idle_expires_at"]),
+            refresh_generation=int(row["refresh_generation"]),
+            created_at=str(row["created_at"]),
+            last_seen_at=str(row["last_seen_at"]),
+            revoked_at=(
+                str(row["revoked_at"])
+                if row["revoked_at"] is not None
+                else None
+            ),
+        )
+
+    def update_session_tokens(
+        self,
+        *,
+        id_hash: str,
+        expected_generation: int,
+        access_token_encrypted: str,
+        refresh_token_encrypted: str | None,
+        id_token_encrypted: str | None,
+        access_expires_at: str,
+        idle_expires_at: str,
+    ) -> bool:
+        with self._connect() as connection:
+            updated = connection.execute(
+                """
+                UPDATE gateway_sessions
+                SET access_token_encrypted = ?,
+                    refresh_token_encrypted = ?,
+                    id_token_encrypted = ?,
+                    access_expires_at = ?,
+                    idle_expires_at = ?,
+                    last_seen_at = ?,
+                    refresh_generation = refresh_generation + 1
+                WHERE id_hash = ?
+                  AND refresh_generation = ?
+                  AND revoked_at IS NULL
+                """,
+                (
+                    access_token_encrypted,
+                    refresh_token_encrypted,
+                    id_token_encrypted,
+                    access_expires_at,
+                    idle_expires_at,
+                    _timestamp(_utc_now()),
+                    id_hash,
+                    expected_generation,
+                ),
+            ).rowcount
+        return bool(updated)
+
+    def touch_session(
+        self,
+        id_hash: str,
+        *,
+        idle_expires_at: str,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE gateway_sessions
+                SET last_seen_at = ?, idle_expires_at = ?
+                WHERE id_hash = ? AND revoked_at IS NULL
+                """,
+                (_timestamp(_utc_now()), idle_expires_at, id_hash),
+            )
+
+    def revoke_session(self, id_hash: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE gateway_sessions
+                SET revoked_at = COALESCE(revoked_at, ?)
+                WHERE id_hash = ?
+                """,
+                (_timestamp(_utc_now()), id_hash),
+            )
+
+    def revoke_user_sessions(self, user_id: int) -> int:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                UPDATE gateway_sessions
+                SET revoked_at = ?
+                WHERE user_id = ? AND revoked_at IS NULL
+                """,
+                (_timestamp(_utc_now()), user_id),
+            ).rowcount
+
+    def cleanup_expired_gateway_state(self) -> None:
+        now = _timestamp(_utc_now())
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM oidc_login_transactions
+                WHERE expires_at <= ?
+                """,
+                (now,),
+            )
+            connection.execute(
+                """
+                DELETE FROM gateway_sessions
+                WHERE session_expires_at <= ?
+                   OR idle_expires_at <= ?
+                   OR revoked_at IS NOT NULL
+                """,
+                (now, now),
+            )
 
     def consume_enrollment_code(
         self,
@@ -606,6 +933,32 @@ class GatewayStore:
             error=(
                 str(row["error"])
                 if row["error"] is not None
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _login_transaction_record(
+        row: sqlite3.Row,
+    ) -> OIDCLoginTransaction:
+        return OIDCLoginTransaction(
+            transaction_hash=str(row["transaction_hash"]),
+            state_hash=str(row["state_hash"]),
+            nonce=str(row["nonce"]),
+            code_verifier_encrypted=str(
+                row["code_verifier_encrypted"]
+            ),
+            redirect_uri=str(row["redirect_uri"]),
+            return_to=(
+                str(row["return_to"])
+                if row["return_to"] is not None
+                else None
+            ),
+            created_at=str(row["created_at"]),
+            expires_at=str(row["expires_at"]),
+            consumed_at=(
+                str(row["consumed_at"])
+                if row["consumed_at"] is not None
                 else None
             ),
         )

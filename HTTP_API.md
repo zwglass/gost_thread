@@ -87,11 +87,19 @@ Authorization: Bearer <api.api_token>
 网关角色的 `GET /api/v1/gateway/auth-config` 也是公开接口，用于前端在用户
 只填写 Gateway 地址时发现 OIDC 登录参数。
 
-网关模式下，共享前端使用 OIDC Access Token：
+网关角色默认使用服务端 OIDC 会话。前端跳转登录：
 
-```http
-Authorization: Bearer <OIDC Access Token>
+```text
+GET /api/v1/gateway/login
 ```
+
+Gateway 完成 callback、Token 交换和刷新，只设置 HttpOnly Session Cookie。
+浏览器不接触 Access Token。业务请求由 `credentials: "include"` 自动携带
+Cookie；变更请求还需提交 Session 状态接口返回的 `X-CSRF-Token`。
+
+为兼容命令行和已有部署，网关仍接受直接 Bearer Access Token；新的共享前端
+不应使用该路径。OIDC Bearer 和 Cookie 会话都应用
+`api.oidc.required_roles` 角色限制。
 
 所有通过网关校验的 OIDC 用户权限相同，可以访问该网关验证的全部节点。
 `GET /api/v1/auth/verified-ips` 返回这些节点当前解析出的全部 IP；详细说明见
@@ -134,7 +142,17 @@ cors_origins = [
 ]
 ```
 
-CORS 不启用 Cookie 凭证；网关使用 OIDC Bearer Token。设置空值可关闭 CORS：
+Gateway Cookie 跨域部署必须显式启用凭证：
+
+```toml
+[api]
+cors_origins = ["https://app.example.com"]
+cors_allow_credentials = true
+```
+
+此时响应包含 `Access-Control-Allow-Credentials: true`，前端请求必须使用
+`credentials: "include"`。凭证模式不能与 `*` Origin 同时使用。设置空来源可
+关闭 CORS：
 
 ```toml
 [api]
@@ -182,14 +200,14 @@ HTTP 状态码：
 | 状态码 | 含义 |
 | --- | --- |
 | `200` | 请求已完成 |
-| `401` | token 缺失或错误 |
-| `403` | 权限不足 |
+| `401` | Session Cookie 或 Bearer token 缺失、过期或错误 |
+| `403` | 角色不足、CSRF Token 错误或 Origin 不允许 |
 | `404` | profile、矿工或服务不存在 |
 | `409` | 另一个变更操作正在执行 |
 | `422` | 请求参数或配置无效 |
 | `500` | 未处理的内部错误 |
-| `502` | systemd、网络或外部命令失败 |
-| `503` | 采矿数据链路未运行 |
+| `502` | systemd、IdP、节点网络或外部命令失败 |
+| `503` | 功能未配置或采矿数据链路未运行 |
 
 ## 5. API 列表
 
@@ -197,6 +215,11 @@ HTTP 状态码：
 | --- | --- | --- |
 | `GET` | `/health` | Liveness，始终不要求 token |
 | `GET` | `/api/v1/gateway/auth-config` | 网关公开登录配置，不要求 token |
+| `GET` | `/api/v1/gateway/login` | 发起 Gateway OIDC 登录 |
+| `GET` | `/api/v1/gateway/callback` | 完成 OIDC 回调并建立 Cookie 会话 |
+| `GET` | `/api/v1/gateway/session` | 查询 Cookie 会话状态 |
+| `POST` | `/api/v1/gateway/session/refresh` | 刷新 Gateway 会话 |
+| `POST` | `/api/v1/gateway/logout` | 撤销 Gateway 会话并退出 |
 | `GET` | `/api/v1/health` | Readiness，矿工和 GOST client 均运行时返回 200 |
 | `GET` | `/api/v1/status` | 查询服务状态 |
 | `GET` | `/api/v1/diagnostics/nvidia-smi` | 执行 `nvidia-smi` |

@@ -80,6 +80,7 @@ class TomlConfigurationTests(unittest.TestCase):
                 "timeout": 45,
                 "signature_max_age": 30,
                 "cors_origins": ["https://app.example"],
+                "cors_allow_credentials": True,
             }
         )
         document["api"]["oidc"].update(
@@ -88,6 +89,13 @@ class TomlConfigurationTests(unittest.TestCase):
                 "audience": "gost-thread-gateway",
                 "required_roles": ["admin", "operator"],
                 "scope": "openid profile email offline_access",
+                "client_id": "gateway-client",
+                "client_secret": "client-secret-value",
+                "redirect_uri": (
+                    "https://gateway.example.com/api/v1/gateway/callback"
+                ),
+                "post_logout_redirect_uri": "https://app.example/",
+                "token_endpoint_auth_method": "client_secret_basic",
             }
         )
         document["api"]["gateway"].update(
@@ -102,6 +110,15 @@ class TomlConfigurationTests(unittest.TestCase):
                     "10.0.0.20",
                     "10.1.0.0/24",
                 ],
+                "session": {
+                    "cookie_name": "__Host-gost_session",
+                    "cookie_secure": True,
+                    "cookie_same_site": "none",
+                    "ttl_seconds": 7200,
+                    "idle_ttl_seconds": 900,
+                    "refresh_leeway_seconds": 30,
+                    "encryption_key": "session-encryption-key-" + "z" * 32,
+                },
             }
         )
         self.config_file.write_text(
@@ -124,6 +141,7 @@ class TomlConfigurationTests(unittest.TestCase):
             config.api.cors_origins,
             ("https://app.example",),
         )
+        self.assertTrue(config.api.cors_allow_credentials)
         self.assertEqual(
             config.api.oidc.required_roles,
             ("admin", "operator"),
@@ -131,6 +149,11 @@ class TomlConfigurationTests(unittest.TestCase):
         self.assertEqual(
             config.api.oidc.scope,
             "openid profile email offline_access",
+        )
+        self.assertEqual(config.api.oidc.client_id, "gateway-client")
+        self.assertEqual(
+            config.api.oidc.token_endpoint_auth_method,
+            "client_secret_basic",
         )
         self.assertEqual(
             config.api.gateway.allowed_node_hosts,
@@ -141,6 +164,11 @@ class TomlConfigurationTests(unittest.TestCase):
             "https://10.0.0.21:8765",
         )
         self.assertEqual(config.api.gateway.status_poll_seconds, 15)
+        self.assertEqual(config.api.gateway.session.ttl_seconds, 7200)
+        self.assertEqual(
+            config.api.gateway.session.idle_ttl_seconds,
+            900,
+        )
         self.assertEqual(
             config.api.gateway.allowed_gateway_sources,
             ("10.0.0.20", "10.1.0.0/24"),
@@ -148,6 +176,8 @@ class TomlConfigurationTests(unittest.TestCase):
         shown = json.dumps(redact_document(config.document))
         self.assertNotIn("x" * 32, shown)
         self.assertNotIn("shared-bootstrap-key", shown)
+        self.assertNotIn("client-secret-value", shown)
+        self.assertNotIn("session-encryption-key", shown)
 
     def test_api_runtime_paths_are_rejected(self) -> None:
         for key, value in (

@@ -18,6 +18,8 @@ APP_CONFIG_SCHEMA_VERSION: Final = 1
 
 _SECRET_KEYS: Final = {
     "api_token",
+    "client_secret",
+    "encryption_key",
     "enrollment_code",
     "password",
     "signing_key",
@@ -66,6 +68,24 @@ class APIOIDCConfig:
     required_roles: tuple[str, ...] = ()
     authorized_party: str = ""
     scope: str = "openid profile email"
+    client_id: str = ""
+    client_secret: str = ""
+    redirect_uri: str = ""
+    post_logout_redirect_uri: str = ""
+    token_endpoint_auth_method: str = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class APIGatewaySessionConfig:
+    cookie_name: str = "__Host-gost_session"
+    cookie_secure: bool = True
+    cookie_same_site: str = "none"
+    cookie_domain: str = ""
+    cookie_path: str = "/"
+    ttl_seconds: int = 28800
+    idle_ttl_seconds: int = 3600
+    refresh_leeway_seconds: int = 60
+    encryption_key: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +98,9 @@ class APIGatewayConfig:
     allowed_node_hosts: tuple[str, ...] = ()
     allowed_gateway_sources: tuple[str, ...] = ()
     allow_node_http: bool = False
+    session: APIGatewaySessionConfig = field(
+        default_factory=APIGatewaySessionConfig
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +115,7 @@ class APIConfig:
     timeout: float = 60.0
     signature_max_age: float = 60.0
     cors_origins: tuple[str, ...] = ("*",)
+    cors_allow_credentials: bool | None = None
     api_token: str = ""
     oidc: APIOIDCConfig = field(default_factory=APIOIDCConfig)
     gateway: APIGatewayConfig = field(default_factory=APIGatewayConfig)
@@ -351,6 +375,7 @@ def _parse_api_config(
     )
     oidc = _table(api, "oidc", prefix, required=False)
     gateway = _table(api, "gateway", prefix, required=False)
+    session = _table(gateway, "session", f"{prefix}.gateway", required=False)
     _reject_keys(
         gateway,
         {"db", "database", "file", "gateway_db", "path", "sqlite"},
@@ -433,6 +458,11 @@ def _parse_api_config(
             default=60.0,
         ),
         cors_origins=cors_origins,
+        cors_allow_credentials=_optional_bool(
+            api.get("cors_allow_credentials"),
+            f"{prefix}.cors_allow_credentials",
+            default=None,
+        ),
         api_token=_optional_str(
             api.get("api_token"),
             f"{prefix}.api_token",
@@ -485,6 +515,29 @@ def _parse_api_config(
                 ).strip()
                 or "openid profile email"
             ),
+            client_id=_optional_str(
+                oidc.get("client_id"),
+                f"{prefix}.oidc.client_id",
+            ),
+            client_secret=_optional_str(
+                oidc.get("client_secret"),
+                f"{prefix}.oidc.client_secret",
+            ),
+            redirect_uri=_optional_str(
+                oidc.get("redirect_uri"),
+                f"{prefix}.oidc.redirect_uri",
+            ),
+            post_logout_redirect_uri=_optional_str(
+                oidc.get("post_logout_redirect_uri"),
+                f"{prefix}.oidc.post_logout_redirect_uri",
+            ),
+            token_endpoint_auth_method=(
+                _optional_str(
+                    oidc.get("token_endpoint_auth_method"),
+                    f"{prefix}.oidc.token_endpoint_auth_method",
+                ).strip()
+                or "none"
+            ),
         ),
         gateway=APIGatewayConfig(
             url=_optional_str(
@@ -532,6 +585,59 @@ def _parse_api_config(
                     f"{prefix}.gateway.allow_node_http",
                     default=False,
                 )
+            ),
+            session=APIGatewaySessionConfig(
+                cookie_name=(
+                    _optional_str(
+                        session.get("cookie_name"),
+                        f"{prefix}.gateway.session.cookie_name",
+                    ).strip()
+                    or "__Host-gost_session"
+                ),
+                cookie_secure=bool(
+                    _optional_bool(
+                        session.get("cookie_secure"),
+                        f"{prefix}.gateway.session.cookie_secure",
+                        default=True,
+                    )
+                ),
+                cookie_same_site=(
+                    _optional_str(
+                        session.get("cookie_same_site"),
+                        f"{prefix}.gateway.session.cookie_same_site",
+                    ).strip().lower()
+                    or "none"
+                ),
+                cookie_domain=_optional_str(
+                    session.get("cookie_domain"),
+                    f"{prefix}.gateway.session.cookie_domain",
+                ).strip(),
+                cookie_path=(
+                    _optional_str(
+                        session.get("cookie_path"),
+                        f"{prefix}.gateway.session.cookie_path",
+                    ).strip()
+                    or "/"
+                ),
+                ttl_seconds=_positive_int(
+                    session.get("ttl_seconds"),
+                    f"{prefix}.gateway.session.ttl_seconds",
+                    default=28800,
+                ),
+                idle_ttl_seconds=_positive_int(
+                    session.get("idle_ttl_seconds"),
+                    f"{prefix}.gateway.session.idle_ttl_seconds",
+                    default=3600,
+                ),
+                refresh_leeway_seconds=_positive_int(
+                    session.get("refresh_leeway_seconds"),
+                    f"{prefix}.gateway.session.refresh_leeway_seconds",
+                    default=60,
+                ),
+                encryption_key=_optional_str(
+                    session.get("encryption_key"),
+                    f"{prefix}.gateway.session.encryption_key",
+                ),
             ),
         ),
     )
@@ -915,3 +1021,18 @@ def _positive_float(
     if result <= 0:
         raise ConfigValidationError(f"{label} must be greater than zero")
     return result
+
+
+def _positive_int(
+    value: Any,
+    label: str,
+    *,
+    default: int,
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigValidationError(f"{label} must be an integer")
+    if value <= 0:
+        raise ConfigValidationError(f"{label} must be greater than zero")
+    return value

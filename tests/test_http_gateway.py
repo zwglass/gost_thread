@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -29,6 +29,12 @@ from gost_thread.http_api.auth import (
     AuthPrincipal,
     AuthenticationError,
     OIDCVerifier,
+)
+from gost_thread.http_api.gateway_session import GatewaySessionManager
+from gost_thread.http_api.gateway_store import GatewayStore
+from gost_thread.http_api.oidc_bff import (
+    OIDCLoginRequest,
+    OIDCTokenSet,
 )
 from gost_thread.http_api.request_signature import sign_request
 from gost_thread.http_api.settings import APIRole
@@ -66,6 +72,83 @@ class MappingVerifier:
 class StaticJWK:
     def __init__(self, key: object) -> None:
         self.key = key
+
+
+class FakeCookieOIDCBFF:
+    def __init__(self) -> None:
+        self.login: OIDCLoginRequest | None = None
+        self.refresh_calls = 0
+        self.revoked: list[str] = []
+
+    async def begin_login(self, *, return_to: str | None) -> OIDCLoginRequest:
+        del return_to
+        self.login = OIDCLoginRequest(
+            transaction_id="transaction-id",
+            state="oidc-state",
+            nonce="oidc-nonce",
+            code_verifier="pkce-verifier",
+            authorization_url="https://id.example.com/authorize",
+        )
+        return self.login
+
+    async def exchange_code(
+        self,
+        *,
+        code: str,
+        code_verifier: str,
+        nonce: str,
+    ) -> OIDCTokenSet:
+        self.assert_exchange(code, code_verifier, nonce)
+        return self._token_set()
+
+    async def refresh(self, refresh_token: str) -> OIDCTokenSet:
+        self.refresh_calls += 1
+        self.assert_refresh(refresh_token)
+        return self._token_set(
+            access_token="refreshed-access-token",
+            refresh_token="refreshed-refresh-token",
+        )
+
+    async def revoke(self, token: str) -> None:
+        self.revoked.append(token)
+
+    async def logout_url(self, id_token: str | None) -> str:
+        self.assert_id_token(id_token)
+        return "https://id.example.com/logout"
+
+    @staticmethod
+    def assert_exchange(code: str, code_verifier: str, nonce: str) -> None:
+        assert code == "authorization-code"
+        assert code_verifier == "pkce-verifier"
+        assert nonce == "oidc-nonce"
+
+    @staticmethod
+    def assert_refresh(refresh_token: str) -> None:
+        assert refresh_token == "refresh-token"
+
+    @staticmethod
+    def assert_id_token(id_token: str | None) -> None:
+        assert id_token == "id-token"
+
+    @staticmethod
+    def _token_set(
+        *,
+        access_token: str = "access-token",
+        refresh_token: str = "refresh-token",
+    ) -> OIDCTokenSet:
+        return OIDCTokenSet(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            id_token="id-token",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            principal=AuthPrincipal(
+                issuer="https://id.example.com",
+                subject="cookie-user",
+                display_name="Cookie User",
+                roles=("viewer",),
+                method="oidc",
+            ),
+        )
 
 
 class OIDCVerifierTests(unittest.TestCase):
@@ -340,6 +423,164 @@ class GatewayAPITests(unittest.TestCase):
             },
         )
 
+    def test_cookie_session_login_business_refresh_and_logout(self) -> None:
+        settings = replace(
+            self.settings,
+            oidc_issuer="https://id.example.com",
+            oidc_audience="ai-platform-api",
+            oidc_client_id="ai-platform-web",
+            oidc_redirect_uri=(
+                "https://gateway.example.com/api/v1/gateway/callback"
+            ),
+            oidc_post_logout_redirect_uri="https://app.example.com/",
+            session_encryption_key="session-key-" + "s" * 32,
+            cors_allow_credentials=True,
+        )
+        bff = FakeCookieOIDCBFF()
+        store = GatewayStore(self.root / "cookie-gateway.sqlite3")
+        manager = GatewaySessionManager(
+            settings=settings,
+            store=store,
+            oidc_bff=bff,  # type: ignore[arg-type]
+        )
+        app = create_app(
+            settings,
+            service=self.service,
+            oidc_bff=bff,  # type: ignore[arg-type]
+            session_manager=manager,
+            gateway_store=store,
+            gateway_http_client=self.gateway_client,
+        )
+        client = TestClient(
+            app,
+            base_url="https://gateway.example.com",
+            client=("192.168.3.100", 50000),
+        )
+
+        rejected_return = client.get(
+            "/api/v1/gateway/login",
+            params={"return_to": "https://attacker.example/steal"},
+            follow_redirects=False,
+        )
+        self.assertEqual(rejected_return.status_code, 422)
+
+        login = client.get(
+            "/api/v1/gateway/login",
+            params={"return_to": "/nodes"},
+            follow_redirects=False,
+        )
+
+        self.assertEqual(login.status_code, 302)
+        self.assertEqual(
+            login.headers["Location"],
+            "https://id.example.com/authorize",
+        )
+        transaction_cookie = login.headers["Set-Cookie"]
+        self.assertIn("__Host-gost_oidc=", transaction_cookie)
+        self.assertIn("HttpOnly", transaction_cookie)
+        self.assertIn("Secure", transaction_cookie)
+        self.assertIn("SameSite=none", transaction_cookie)
+
+        wrong_state = client.get(
+            "/api/v1/gateway/callback",
+            params={
+                "code": "authorization-code",
+                "state": "wrong-state",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(wrong_state.status_code, 400)
+
+        callback = client.get(
+            "/api/v1/gateway/callback",
+            params={
+                "code": "authorization-code",
+                "state": "oidc-state",
+            },
+            follow_redirects=False,
+        )
+
+        self.assertEqual(callback.status_code, 303)
+        self.assertEqual(
+            callback.headers["Location"],
+            "https://app.example.com/nodes",
+        )
+        callback_cookies = "\n".join(
+            callback.headers.get_list("set-cookie")
+        )
+        self.assertIn("__Host-gost_session=", callback_cookies)
+        self.assertIn("HttpOnly", callback_cookies)
+        self.assertIn("__Host-gost_csrf=", callback_cookies)
+        self.assertNotIn("access-token", callback.text)
+
+        replay = client.get(
+            "/api/v1/gateway/callback",
+            params={
+                "code": "authorization-code",
+                "state": "oidc-state",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(replay.status_code, 400)
+
+        session = client.get("/api/v1/gateway/session")
+        self.assertEqual(session.status_code, 200)
+        session_data = session.json()["data"]
+        self.assertTrue(session_data["authenticated"])
+        self.assertEqual(
+            session_data["user"]["subject"],
+            "cookie-user",
+        )
+        csrf_token = session_data["csrf_token"]
+        self.assertTrue(csrf_token)
+
+        business = client.get("/api/v1/gateway/nodes")
+        self.assertEqual(business.status_code, 200)
+
+        missing_csrf = client.post(
+            "/api/v1/gateway/enrollment-codes",
+            json={"lifetime_seconds": 600},
+        )
+        self.assertEqual(missing_csrf.status_code, 403)
+
+        created = client.post(
+            "/api/v1/gateway/enrollment-codes",
+            headers={
+                "X-CSRF-Token": csrf_token,
+                "Origin": "https://app.example.com",
+            },
+            json={"lifetime_seconds": 600},
+        )
+        self.assertEqual(created.status_code, 201)
+
+        refreshed = client.post(
+            "/api/v1/gateway/session/refresh",
+            headers={
+                "X-CSRF-Token": csrf_token,
+                "Origin": "https://app.example.com",
+            },
+        )
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(bff.refresh_calls, 1)
+
+        logout = client.post(
+            "/api/v1/gateway/logout",
+            headers={
+                "X-CSRF-Token": csrf_token,
+                "Origin": "https://app.example.com",
+            },
+        )
+        self.assertEqual(logout.status_code, 200)
+        self.assertEqual(
+            logout.json()["data"]["logout_url"],
+            "https://id.example.com/logout",
+        )
+        self.assertEqual(bff.revoked, ["refreshed-refresh-token"])
+        after_logout = client.get("/api/v1/gateway/session")
+        self.assertFalse(
+            after_logout.json()["data"]["authenticated"]
+        )
+
     def test_shared_enrollment_key_can_refresh_the_same_node(self) -> None:
         shared_key = "shared-enrollment-" + "s" * 32
         settings = replace(
@@ -511,6 +752,10 @@ class GatewayAPITests(unittest.TestCase):
         self.assertEqual(
             allowed.headers["Access-Control-Allow-Origin"],
             "https://app.example.com",
+        )
+        self.assertEqual(
+            allowed.headers["Access-Control-Allow-Credentials"],
+            "true",
         )
         self.assertEqual(denied.status_code, 400)
         self.assertNotIn("Access-Control-Allow-Origin", denied.headers)

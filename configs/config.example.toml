@@ -18,6 +18,7 @@ systemctl = ""
 timeout = 60
 signature_max_age = 60
 cors_origins = ["*"]
+cors_allow_credentials = false
 api_token = ""
 
 [api.oidc]
@@ -29,6 +30,11 @@ roles_claim = "groups"
 required_roles = []
 authorized_party = ""
 scope = "openid profile email"
+client_id = ""
+client_secret = ""
+redirect_uri = ""
+post_logout_redirect_uri = ""
+token_endpoint_auth_method = "none"
 
 [api.gateway]
 url = ""
@@ -39,6 +45,17 @@ signing_key = ""
 allowed_node_hosts = []
 allowed_gateway_sources = []
 allow_node_http = false
+
+[api.gateway.session]
+cookie_name = "__Host-gost_session"
+cookie_secure = true
+cookie_same_site = "none"
+cookie_domain = ""
+cookie_path = "/"
+ttl_seconds = 28800
+idle_ttl_seconds = 3600
+refresh_leeway_seconds = 60
+encryption_key = ""
 
 [miners.update]
 channel = "latest"

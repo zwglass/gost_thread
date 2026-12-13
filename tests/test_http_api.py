@@ -358,6 +358,7 @@ class APISettingsTests(unittest.TestCase):
                     "GOST_THREAD_PROJECT_DIR": str(root / "project"),
                     "GOST_THREAD_STATE_DIR": str(root / "state"),
                     "GOST_THREAD_ROLE": "gateway",
+                    "GOST_THREAD_CORS_ORIGINS": "https://app.example",
                 },
             )
 
@@ -404,6 +405,30 @@ class APISettingsTests(unittest.TestCase):
                     "GOST_THREAD_OIDC_SCOPE": (
                         " openid   profile email "
                     ),
+                    "GOST_THREAD_OIDC_CLIENT_ID": "gateway-client",
+                    "GOST_THREAD_OIDC_CLIENT_SECRET": "client-secret",
+                    "GOST_THREAD_OIDC_REDIRECT_URI": (
+                        "https://gateway.example/api/v1/gateway/callback"
+                    ),
+                    "GOST_THREAD_OIDC_POST_LOGOUT_REDIRECT_URI": (
+                        "https://app.example/"
+                    ),
+                    "GOST_THREAD_OIDC_TOKEN_ENDPOINT_AUTH_METHOD": (
+                        "client_secret_post"
+                    ),
+                    "GOST_THREAD_CORS_ORIGINS": "https://app.example",
+                    "GOST_THREAD_CORS_ALLOW_CREDENTIALS": "1",
+                    "GOST_THREAD_SESSION_COOKIE_NAME": (
+                        "__Host-gost_session"
+                    ),
+                    "GOST_THREAD_SESSION_COOKIE_SECURE": "1",
+                    "GOST_THREAD_SESSION_COOKIE_SAME_SITE": "none",
+                    "GOST_THREAD_SESSION_TTL_SECONDS": "7200",
+                    "GOST_THREAD_SESSION_IDLE_TTL_SECONDS": "900",
+                    "GOST_THREAD_SESSION_REFRESH_LEEWAY_SECONDS": "30",
+                    "GOST_THREAD_SESSION_ENCRYPTION_KEY": (
+                        "session-encryption-key-" + "z" * 32
+                    ),
                 },
             )
 
@@ -445,6 +470,16 @@ class APISettingsTests(unittest.TestCase):
             settings.oidc_scope,
             "openid profile email",
         )
+        self.assertEqual(settings.oidc_client_id, "gateway-client")
+        self.assertEqual(settings.oidc_client_secret, "client-secret")
+        self.assertEqual(
+            settings.oidc_token_endpoint_auth_method,
+            "client_secret_post",
+        )
+        self.assertTrue(settings.cors_allow_credentials)
+        self.assertEqual(settings.session_ttl_seconds, 7200)
+        self.assertEqual(settings.session_idle_ttl_seconds, 900)
+        self.assertTrue(settings.oidc_bff_configured)
 
     def test_invalid_gateway_source_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,6 +496,41 @@ class APISettingsTests(unittest.TestCase):
                             "10.0.0.20,not-an-ip"
                         ),
                     },
+                )
+
+    def test_cookie_credentials_configuration_is_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = {
+                "config_dir": root / "config",
+                "project_dir": root,
+                "role": "gateway",
+                "cors_origins": ("https://app.example",),
+            }
+            with self.assertRaisesRegex(
+                ValueError,
+                "session_cookie_secure must be true",
+            ):
+                APISettings(
+                    **common,
+                    session_cookie_secure=False,
+                    session_cookie_same_site="none",
+                )
+            with self.assertRaisesRegex(ValueError, "must not set a Domain"):
+                APISettings(
+                    **common,
+                    session_cookie_domain="app.example",
+                )
+            with self.assertRaisesRegex(
+                ValueError,
+                "explicit origin allowlist",
+            ):
+                APISettings(
+                    config_dir=root / "config",
+                    project_dir=root,
+                    role="gateway",
+                    cors_origins=("*",),
+                    cors_allow_credentials=True,
                 )
 
 

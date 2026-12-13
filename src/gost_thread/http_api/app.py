@@ -28,7 +28,12 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from gost_thread import __version__
@@ -75,6 +80,13 @@ from gost_thread.http_api.gateway_store import (
     NodeStatusSnapshot,
     UserRecord,
 )
+from gost_thread.http_api.gateway_session import (
+    ActiveGatewaySession,
+    GatewaySessionError,
+    GatewaySessionForbidden,
+    GatewaySessionManager,
+    GatewaySessionNotFound,
+)
 from gost_thread.http_api.models import (
     ApiEnvelope,
     ApiError,
@@ -95,6 +107,13 @@ from gost_thread.base_utils.request_signature import (
 )
 from gost_thread.http_api.service import HTTPAPIService
 from gost_thread.http_api.settings import APIRole, APISettings
+from gost_thread.http_api.oidc_bff import OIDCBFFClient, OIDCBFFError
+
+
+CSRF_COOKIE_NAME: str = "__Host-gost_csrf"
+CSRF_HEADER_NAME: str = "X-CSRF-Token"
+LOGIN_TRANSACTION_COOKIE_NAME: str = "__Host-gost_oidc"
+SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class OperationBusyError(RuntimeError):
@@ -109,6 +128,8 @@ class APIState:
     service: HTTPAPIService
     operation_lock: threading.Lock
     oidc_verifier: IdentityVerifier | None
+    oidc_bff: OIDCBFFClient | None
+    session_manager: GatewaySessionManager | None
     gateway_store: GatewayStore | None
     replay_cache: ReplayCache
 
@@ -210,6 +231,241 @@ def _peer_is_loopback(request: Request) -> bool:
         return False
 
 
+def _origin(value: str) -> str | None:
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _allowed_browser_origins(settings: APISettings) -> frozenset[str]:
+    origins = {
+        origin
+        for value in settings.cors_origins
+        if (origin := _origin(value)) is not None
+    }
+    if (
+        settings.gateway_url is not None
+        and (origin := _origin(settings.gateway_url)) is not None
+    ):
+        origins.add(origin)
+    return frozenset(origins)
+
+
+def _validated_return_to(
+    settings: APISettings,
+    value: str | None,
+) -> str | None:
+    if value is None or not value.strip():
+        return None
+    selected = value.strip()
+    if "\r" in selected or "\n" in selected:
+        raise HTTPException(status_code=422, detail="invalid return_to")
+    if selected.startswith("/"):
+        if selected.startswith("//"):
+            raise HTTPException(status_code=422, detail="invalid return_to")
+        return selected
+    origin = _origin(selected)
+    if origin is None or origin not in _allowed_browser_origins(settings):
+        raise HTTPException(status_code=422, detail="invalid return_to")
+    return selected
+
+
+def _frontend_redirect_url(
+    settings: APISettings,
+    return_to: str | None,
+) -> str:
+    selected = _validated_return_to(settings, return_to)
+    if selected is None:
+        origins = [
+            origin
+            for value in settings.cors_origins
+            if (origin := _origin(value)) is not None
+        ]
+        if origins:
+            return origins[0] + "/"
+        if settings.gateway_url is not None:
+            return settings.gateway_url + "/"
+        raise HTTPException(
+            status_code=503,
+            detail="gateway frontend redirect URL is not configured",
+        )
+    if selected.startswith("/"):
+        origins = [
+            origin
+            for value in settings.cors_origins
+            if (origin := _origin(value)) is not None
+        ]
+        base = (
+            origins[0]
+            if origins
+            else str(settings.gateway_url or "").rstrip("/")
+        )
+        if not base:
+            raise HTTPException(
+                status_code=503,
+                detail="gateway frontend redirect URL is not configured",
+            )
+        return f"{base.rstrip('/')}/{selected.lstrip('/')}"
+    return selected
+
+
+def _login_cookie_name(settings: APISettings) -> str:
+    return (
+        LOGIN_TRANSACTION_COOKIE_NAME
+        if (
+            settings.session_cookie_secure
+            and settings.session_cookie_path == "/"
+            and settings.session_cookie_domain is None
+        )
+        else "gost_oidc"
+    )
+
+
+def _csrf_cookie_name(settings: APISettings) -> str:
+    return (
+        CSRF_COOKIE_NAME
+        if (
+            settings.session_cookie_secure
+            and settings.session_cookie_path == "/"
+            and settings.session_cookie_domain is None
+        )
+        else "gost_csrf"
+    )
+
+
+def _set_browser_cookie(
+    response: Response,
+    settings: APISettings,
+    *,
+    name: str,
+    value: str,
+    max_age: int,
+    http_only: bool,
+) -> None:
+    response.set_cookie(
+        name,
+        value,
+        max_age=max_age,
+        path=settings.session_cookie_path,
+        domain=settings.session_cookie_domain,
+        secure=settings.session_cookie_secure,
+        httponly=http_only,
+        samesite=settings.session_cookie_same_site,
+    )
+
+
+def _delete_browser_cookie(
+    response: Response,
+    settings: APISettings,
+    *,
+    name: str,
+    http_only: bool,
+) -> None:
+    response.delete_cookie(
+        name,
+        path=settings.session_cookie_path,
+        domain=settings.session_cookie_domain,
+        secure=settings.session_cookie_secure,
+        httponly=http_only,
+        samesite=settings.session_cookie_same_site,
+    )
+
+
+def _clear_gateway_browser_cookies(
+    response: Response,
+    settings: APISettings,
+) -> None:
+    _delete_browser_cookie(
+        response,
+        settings,
+        name=settings.session_cookie_name,
+        http_only=True,
+    )
+    _delete_browser_cookie(
+        response,
+        settings,
+        name=_csrf_cookie_name(settings),
+        http_only=False,
+    )
+
+
+def _session_status_data(
+    request: Request,
+    session: ActiveGatewaySession,
+) -> dict[str, Any]:
+    settings = _state(request).settings
+    user = session.record.user
+    return {
+        "authenticated": True,
+        "user": {
+            "issuer": user.issuer,
+            "subject": user.subject,
+            "display_name": user.display_name,
+            "roles": list(user.roles),
+        },
+        "expires_at": session.record.session_expires_at,
+        "csrf_token": request.cookies.get(
+            _csrf_cookie_name(settings),
+            "",
+        ),
+    }
+
+
+def _validate_session_csrf(
+    request: Request,
+    settings: APISettings,
+) -> None:
+    if request.method in SAFE_HTTP_METHODS:
+        return
+    expected = request.cookies.get(_csrf_cookie_name(settings), "")
+    supplied = request.headers.get(CSRF_HEADER_NAME, "")
+    if (
+        not expected
+        or not supplied
+        or not secrets.compare_digest(expected, supplied)
+    ):
+        raise HTTPException(status_code=403, detail="invalid CSRF token")
+    origin = request.headers.get("Origin")
+    if origin is not None and origin.rstrip("/") not in (
+        _allowed_browser_origins(settings)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="request origin is not allowed",
+        )
+
+
+async def _session_from_cookie(
+    request: Request,
+    *,
+    auto_refresh: bool = True,
+) -> ActiveGatewaySession:
+    state = _state(request)
+    if state.session_manager is None:
+        raise HTTPException(
+            status_code=503,
+            detail="gateway Cookie session is not configured",
+        )
+    raw_id = request.cookies.get(state.settings.session_cookie_name, "")
+    if not raw_id:
+        raise _unauthorized("missing gateway session")
+    try:
+        session = (
+            await state.session_manager.authenticate(raw_id)
+            if auto_refresh
+            else await state.session_manager.load(raw_id)
+        )
+    except GatewaySessionForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (GatewaySessionNotFound, GatewaySessionError) as exc:
+        raise _unauthorized(str(exc)) from exc
+    _validate_session_csrf(request, state.settings)
+    request.state.gateway_session = session
+    request.state.principal = session.principal
+    return session
+
+
 def _gateway_source_allowed(request: Request, settings: APISettings) -> bool:
     if not settings.gateway_allowed_sources:
         return True
@@ -247,21 +503,19 @@ def _unauthorized(message: str) -> HTTPException:
     )
 
 
-def _authenticate_gateway_user(
+async def _authenticate_gateway_user(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
 ) -> AuthPrincipal:
     state = _state(request)
     token = _bearer_token(authorization)
-    if token is None:
-        raise _unauthorized("missing bearer token")
-    if _matches_api_token(state.settings, token):
+    if token is not None and _matches_api_token(state.settings, token):
         if not _is_local_request(request):
             raise _unauthorized(
                 "local API token is only accepted from loopback"
             )
         principal = _local_principal()
-    elif state.oidc_verifier is not None:
+    elif token is not None and state.oidc_verifier is not None:
         try:
             principal = state.oidc_verifier.verify(token)
         except AuthenticationError as exc:
@@ -277,8 +531,15 @@ def _authenticate_gateway_user(
                     + ", ".join(required_roles)
                 ),
             )
+    elif token is None and state.session_manager is not None:
+        session = await _session_from_cookie(request)
+        return session.principal
     else:
-        raise _unauthorized("invalid bearer token")
+        raise _unauthorized(
+            "missing gateway session"
+            if token is None
+            else "invalid bearer token"
+        )
     request.state.principal = principal
     return principal
 
@@ -714,6 +975,8 @@ def create_app(
     *,
     service: HTTPAPIService | None = None,
     oidc_verifier: IdentityVerifier | None = None,
+    oidc_bff: OIDCBFFClient | None = None,
+    session_manager: GatewaySessionManager | None = None,
     gateway_store: GatewayStore | None = None,
     gateway_http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
@@ -742,6 +1005,8 @@ def create_app(
             authorized_party=selected_settings.oidc_authorized_party,
         )
     selected_store = gateway_store
+    selected_bff = oidc_bff
+    selected_session_manager = session_manager
     if selected_settings.role is APIRole.GATEWAY:
         if (
             not selected_settings.gateway_signing_key
@@ -782,6 +1047,42 @@ def create_app(
             raise ValueError(
                 "gateway role requires OIDC or a local API token"
             )
+    if (selected_bff is None) != (selected_session_manager is None):
+        raise ValueError(
+            "oidc_bff and session_manager must be provided together"
+        )
+    if (
+        selected_bff is None
+        and selected_session_manager is None
+        and selected_settings.oidc_bff_configured
+        and selected_store is not None
+        and selected_verifier is not None
+    ):
+        selected_bff = OIDCBFFClient(
+            issuer=selected_settings.oidc_issuer or "",
+            audience=selected_settings.oidc_audience or "",
+            client_id=selected_settings.oidc_client_id or "",
+            redirect_uri=selected_settings.oidc_redirect_uri or "",
+            scope=selected_settings.oidc_scope,
+            client_secret=selected_settings.oidc_client_secret,
+            post_logout_redirect_uri=(
+                selected_settings.oidc_post_logout_redirect_uri
+            ),
+            token_endpoint_auth_method=(
+                selected_settings.oidc_token_endpoint_auth_method
+            ),
+            jwks_url=selected_settings.oidc_jwks_url,
+            algorithms=selected_settings.oidc_algorithms,
+            roles_claim=selected_settings.oidc_roles_claim,
+            authorized_party=selected_settings.oidc_authorized_party,
+            timeout=selected_settings.timeout,
+            verifier=selected_verifier,
+        )
+        selected_session_manager = GatewaySessionManager(
+            settings=selected_settings,
+            store=selected_store,
+            oidc_bff=selected_bff,
+        )
     gateway_status_client = gateway_http_client
     gateway_status_task: asyncio.Task[None] | None = None
 
@@ -789,6 +1090,8 @@ def create_app(
     async def lifespan(_app: FastAPI) -> Any:
         nonlocal gateway_status_client, gateway_status_task
         if selected_settings.role is APIRole.GATEWAY:
+            assert selected_store is not None
+            selected_store.cleanup_expired_gateway_state()
             if gateway_status_client is None:
                 gateway_status_client = httpx.AsyncClient(
                     timeout=selected_settings.timeout,
@@ -835,6 +1138,8 @@ def create_app(
         service=selected_service,
         operation_lock=threading.Lock(),
         oidc_verifier=selected_verifier,
+        oidc_bff=selected_bff,
+        session_manager=selected_session_manager,
         gateway_store=selected_store,
         replay_cache=ReplayCache(),
     )
@@ -842,7 +1147,9 @@ def create_app(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(selected_settings.cors_origins),
-            allow_credentials=False,
+            allow_credentials=bool(
+                selected_settings.cors_allow_credentials
+            ),
             allow_methods=["*"],
             allow_headers=["*"],
             expose_headers=["X-Request-ID"],
@@ -1006,6 +1313,246 @@ def create_app(
         )
 
         @app.get(
+            "/api/v1/gateway/login",
+            tags=["gateway-session"],
+        )
+        async def gateway_login(
+            request: Request,
+            return_to: str | None = None,
+        ) -> RedirectResponse:
+            state = _state(request)
+            if state.session_manager is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="gateway Cookie session is not configured",
+                )
+            selected_return_to = _validated_return_to(
+                state.settings,
+                return_to,
+            )
+            try:
+                login = await state.session_manager.begin_login(
+                    return_to=selected_return_to,
+                )
+            except OIDCBFFError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            response = RedirectResponse(
+                login.authorization_url,
+                status_code=302,
+            )
+            _set_browser_cookie(
+                response,
+                state.settings,
+                name=_login_cookie_name(state.settings),
+                value=login.transaction_id,
+                max_age=600,
+                http_only=True,
+            )
+            return response
+
+        @app.get(
+            "/api/v1/gateway/callback",
+            tags=["gateway-session"],
+        )
+        async def gateway_callback(
+            request: Request,
+            code: str | None = None,
+            state_value: Annotated[
+                str | None,
+                Query(alias="state"),
+            ] = None,
+            error: str | None = None,
+            error_description: str | None = None,
+        ) -> RedirectResponse:
+            api_state = _state(request)
+            manager = api_state.session_manager
+            if manager is None or api_state.oidc_bff is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="gateway Cookie session is not configured",
+                )
+            transaction_id = request.cookies.get(
+                _login_cookie_name(api_state.settings),
+                "",
+            )
+            if not transaction_id or state_value is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="missing OIDC login transaction",
+                )
+            try:
+                transaction = manager.consume_login(
+                    transaction_id=transaction_id,
+                    state=state_value,
+                )
+            except GatewaySessionError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if error is not None:
+                detail = error_description or error
+                raise HTTPException(status_code=400, detail=detail)
+            if code is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="OIDC callback has no authorization code",
+                )
+            try:
+                token_set = await api_state.oidc_bff.exchange_code(
+                    code=code,
+                    code_verifier=transaction.code_verifier,
+                    nonce=transaction.nonce,
+                )
+            except OIDCBFFError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            try:
+                raw_session_id, _session = manager.create(token_set)
+            except GatewaySessionForbidden as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except GatewaySessionError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            csrf_token = secrets.token_urlsafe(32)
+            response = RedirectResponse(
+                _frontend_redirect_url(
+                    api_state.settings,
+                    transaction.return_to,
+                ),
+                status_code=303,
+            )
+            _set_browser_cookie(
+                response,
+                api_state.settings,
+                name=api_state.settings.session_cookie_name,
+                value=raw_session_id,
+                max_age=api_state.settings.session_ttl_seconds,
+                http_only=True,
+            )
+            _set_browser_cookie(
+                response,
+                api_state.settings,
+                name=_csrf_cookie_name(api_state.settings),
+                value=csrf_token,
+                max_age=api_state.settings.session_ttl_seconds,
+                http_only=False,
+            )
+            _delete_browser_cookie(
+                response,
+                api_state.settings,
+                name=_login_cookie_name(api_state.settings),
+                http_only=True,
+            )
+            return response
+
+        @app.get(
+            "/api/v1/gateway/session",
+            tags=["gateway-session"],
+        )
+        async def gateway_session_status(
+            request: Request,
+        ) -> JSONResponse:
+            api_state = _state(request)
+            manager = api_state.session_manager
+            if manager is None:
+                return _ok(
+                    request,
+                    {
+                        "authenticated": False,
+                    },
+                )
+            raw_session_id = request.cookies.get(
+                api_state.settings.session_cookie_name,
+                "",
+            )
+            if not raw_session_id:
+                return _ok(request, {"authenticated": False})
+            try:
+                session = await manager.authenticate(raw_session_id)
+            except (GatewaySessionNotFound, GatewaySessionError):
+                response = _ok(
+                    request,
+                    {
+                        "authenticated": False,
+                    },
+                )
+                _clear_gateway_browser_cookies(
+                    response,
+                    api_state.settings,
+                )
+                return response
+            csrf_name = _csrf_cookie_name(api_state.settings)
+            csrf_token = request.cookies.get(csrf_name, "")
+            generated_csrf = not csrf_token
+            if generated_csrf:
+                csrf_token = secrets.token_urlsafe(32)
+            data = _session_status_data(request, session)
+            data["csrf_token"] = csrf_token
+            response = _ok(
+                request,
+                data,
+            )
+            if generated_csrf:
+                _set_browser_cookie(
+                    response,
+                    api_state.settings,
+                    name=csrf_name,
+                    value=csrf_token,
+                    max_age=api_state.settings.session_ttl_seconds,
+                    http_only=False,
+                )
+            return response
+
+        @app.post(
+            "/api/v1/gateway/session/refresh",
+            tags=["gateway-session"],
+        )
+        async def gateway_session_refresh(
+            request: Request,
+        ) -> JSONResponse:
+            api_state = _state(request)
+            session = await _session_from_cookie(
+                request,
+                auto_refresh=False,
+            )
+            manager = api_state.session_manager
+            assert manager is not None
+            try:
+                refreshed = await manager.refresh(session.raw_id)
+            except GatewaySessionForbidden as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except (GatewaySessionNotFound, GatewaySessionError) as exc:
+                raise _unauthorized(str(exc)) from exc
+            return _ok(
+                request,
+                _session_status_data(request, refreshed),
+            )
+
+        @app.post(
+            "/api/v1/gateway/logout",
+            tags=["gateway-session"],
+        )
+        async def gateway_logout(
+            request: Request,
+        ) -> JSONResponse:
+            api_state = _state(request)
+            session = await _session_from_cookie(
+                request,
+                auto_refresh=False,
+            )
+            manager = api_state.session_manager
+            assert manager is not None
+            logout_url = await manager.revoke(session.raw_id)
+            response = _ok(
+                request,
+                {
+                    "logged_out": True,
+                    "logout_url": logout_url,
+                },
+            )
+            _clear_gateway_browser_cookies(
+                response,
+                api_state.settings,
+            )
+            return response
+
+        @app.get(
             "/api/v1/gateway/auth-config",
             tags=["gateway"],
         )
@@ -1015,7 +1562,7 @@ def create_app(
                 settings.gateway_url is None
                 or settings.oidc_issuer is None
                 or settings.oidc_audience is None
-                or settings.oidc_authorized_party is None
+                or settings.oidc_client_id is None
             ):
                 raise HTTPException(
                     status_code=503,
@@ -1028,7 +1575,7 @@ def create_app(
                     "role": settings.role.value,
                     "oidc": {
                         "issuer": settings.oidc_issuer,
-                        "client_id": settings.oidc_authorized_party,
+                        "client_id": settings.oidc_client_id,
                         "audience": settings.oidc_audience,
                         "scope": settings.oidc_scope,
                     },

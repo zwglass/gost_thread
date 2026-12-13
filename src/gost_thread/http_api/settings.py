@@ -19,7 +19,20 @@ DEFAULT_API_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_CORS_ORIGINS: Final = ("*",)
 DEFAULT_OIDC_ALGORITHMS: Final = ("RS256",)
 DEFAULT_OIDC_SCOPE: Final = "openid profile email"
+DEFAULT_OIDC_TOKEN_ENDPOINT_AUTH_METHOD: Final = "none"
+DEFAULT_SESSION_COOKIE_NAME: Final = "__Host-gost_session"
+DEFAULT_SESSION_COOKIE_SECURE: Final = True
+DEFAULT_SESSION_COOKIE_SAME_SITE: Final = "none"
+DEFAULT_SESSION_COOKIE_PATH: Final = "/"
+DEFAULT_SESSION_TTL_SECONDS: Final = 28800
+DEFAULT_SESSION_IDLE_TTL_SECONDS: Final = 3600
+DEFAULT_SESSION_REFRESH_LEEWAY_SECONDS: Final = 60
 DEFAULT_SIGNATURE_MAX_AGE_SECONDS: Final = 60.0
+OIDC_TOKEN_ENDPOINT_AUTH_METHODS: Final = {
+    "none",
+    "client_secret_basic",
+    "client_secret_post",
+}
 
 
 class APIRole(StrEnum):
@@ -87,6 +100,15 @@ def _normalize_source_networks(
     return tuple(normalized)
 
 
+def _optional_environment_bool(
+    values: Mapping[str, str],
+    key: str,
+) -> bool | None:
+    if key not in values:
+        return None
+    return values[key].strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True, slots=True)
 class APISettings:
     """Runtime settings shared by all HTTP API requests."""
@@ -100,6 +122,7 @@ class APISettings:
     use_sudo: bool | None = None
     api_token: str | None = None
     cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
+    cors_allow_credentials: bool | None = None
     role: APIRole = APIRole.STANDALONE
     oidc_issuer: str | None = None
     oidc_audience: str | None = None
@@ -110,6 +133,24 @@ class APISettings:
     oidc_required_roles: tuple[str, ...] = ()
     oidc_authorized_party: str | None = None
     oidc_scope: str = DEFAULT_OIDC_SCOPE
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_redirect_uri: str | None = None
+    oidc_post_logout_redirect_uri: str | None = None
+    oidc_token_endpoint_auth_method: str = (
+        DEFAULT_OIDC_TOKEN_ENDPOINT_AUTH_METHOD
+    )
+    session_cookie_name: str = DEFAULT_SESSION_COOKIE_NAME
+    session_cookie_secure: bool = DEFAULT_SESSION_COOKIE_SECURE
+    session_cookie_same_site: str = DEFAULT_SESSION_COOKIE_SAME_SITE
+    session_cookie_domain: str | None = None
+    session_cookie_path: str = DEFAULT_SESSION_COOKIE_PATH
+    session_ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS
+    session_idle_ttl_seconds: int = DEFAULT_SESSION_IDLE_TTL_SECONDS
+    session_refresh_leeway_seconds: int = (
+        DEFAULT_SESSION_REFRESH_LEEWAY_SECONDS
+    )
+    session_encryption_key: str | None = None
     gateway_url: str | None = None
     gateway_enrollment_code: str | None = None
     gateway_advertised_endpoint: str | None = None
@@ -145,6 +186,18 @@ class APISettings:
             self,
             "cors_origins",
             _normalize_cors_origins(self.cors_origins),
+        )
+        selected_cors_credentials = self.cors_allow_credentials
+        if selected_cors_credentials is None:
+            selected_cors_credentials = role is APIRole.GATEWAY
+        if selected_cors_credentials and "*" in self.cors_origins:
+            raise ValueError(
+                "CORS credentials require an explicit origin allowlist"
+            )
+        object.__setattr__(
+            self,
+            "cors_allow_credentials",
+            selected_cors_credentials,
         )
         object.__setattr__(
             self,
@@ -218,10 +271,117 @@ class APISettings:
                 "oidc_authorized_party",
                 self.oidc_authorized_party.strip() or None,
             )
+        if self.oidc_client_id is not None:
+            object.__setattr__(
+                self,
+                "oidc_client_id",
+                self.oidc_client_id.strip() or None,
+            )
+        if self.oidc_client_id is None:
+            object.__setattr__(
+                self,
+                "oidc_client_id",
+                self.oidc_authorized_party,
+            )
+        if self.oidc_client_secret is not None:
+            object.__setattr__(
+                self,
+                "oidc_client_secret",
+                self.oidc_client_secret.strip() or None,
+            )
+        for field_name in (
+            "oidc_redirect_uri",
+            "oidc_post_logout_redirect_uri",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                object.__setattr__(
+                    self,
+                    field_name,
+                    value.strip() or None,
+                )
+        auth_method = self.oidc_token_endpoint_auth_method.strip().lower()
+        if auth_method not in OIDC_TOKEN_ENDPOINT_AUTH_METHODS:
+            raise ValueError(
+                "oidc_token_endpoint_auth_method must be one of: "
+                + ", ".join(sorted(OIDC_TOKEN_ENDPOINT_AUTH_METHODS))
+            )
+        object.__setattr__(
+            self,
+            "oidc_token_endpoint_auth_method",
+            auth_method,
+        )
+        if auth_method != "none" and self.oidc_client_secret is None:
+            raise ValueError(
+                "OIDC client_secret is required for the selected "
+                "token endpoint auth method"
+            )
         selected_oidc_scope = " ".join(self.oidc_scope.split())
         if not selected_oidc_scope:
             raise ValueError("oidc_scope must not be empty")
         object.__setattr__(self, "oidc_scope", selected_oidc_scope)
+        selected_cookie_name = self.session_cookie_name.strip()
+        if not selected_cookie_name:
+            raise ValueError("session_cookie_name must not be empty")
+        selected_same_site = self.session_cookie_same_site.strip().lower()
+        if selected_same_site not in {"lax", "strict", "none"}:
+            raise ValueError(
+                "session_cookie_same_site must be lax, strict, or none"
+            )
+        if selected_same_site == "none" and not self.session_cookie_secure:
+            raise ValueError(
+                "session_cookie_secure must be true when "
+                "session_cookie_same_site is none"
+            )
+        selected_cookie_path = self.session_cookie_path.strip() or "/"
+        selected_cookie_domain = (
+            self.session_cookie_domain.strip()
+            if self.session_cookie_domain is not None
+            else ""
+        ) or None
+        if selected_cookie_name.startswith("__Host-"):
+            if not self.session_cookie_secure:
+                raise ValueError("__Host- cookies must be Secure")
+            if selected_cookie_path != "/":
+                raise ValueError("__Host- cookie path must be '/'")
+            if selected_cookie_domain is not None:
+                raise ValueError("__Host- cookies must not set a Domain")
+        if self.session_ttl_seconds <= 0:
+            raise ValueError("session_ttl_seconds must be greater than zero")
+        if self.session_idle_ttl_seconds <= 0:
+            raise ValueError(
+                "session_idle_ttl_seconds must be greater than zero"
+            )
+        if self.session_idle_ttl_seconds > self.session_ttl_seconds:
+            raise ValueError(
+                "session_idle_ttl_seconds cannot exceed session_ttl_seconds"
+            )
+        if self.session_refresh_leeway_seconds <= 0:
+            raise ValueError(
+                "session_refresh_leeway_seconds must be greater than zero"
+            )
+        object.__setattr__(self, "session_cookie_name", selected_cookie_name)
+        object.__setattr__(self, "session_cookie_same_site", selected_same_site)
+        object.__setattr__(self, "session_cookie_path", selected_cookie_path)
+        object.__setattr__(
+            self,
+            "session_cookie_domain",
+            selected_cookie_domain,
+        )
+        if self.session_encryption_key is not None:
+            selected_session_key = self.session_encryption_key.strip() or None
+            if (
+                selected_session_key is not None
+                and len(selected_session_key.encode("utf-8")) < 32
+            ):
+                raise ValueError(
+                    "session_encryption_key must contain at least 32 bytes"
+                )
+            object.__setattr__(
+                self,
+                "session_encryption_key",
+                selected_session_key,
+            )
         if self.gateway_url is not None:
             object.__setattr__(
                 self,
@@ -317,6 +477,10 @@ class APISettings:
             use_sudo=selected_use_sudo,
             api_token=token,
             cors_origins=_normalize_cors_origins(selected_cors_origins),
+            cors_allow_credentials=_optional_environment_bool(
+                values,
+                "GOST_THREAD_CORS_ALLOW_CREDENTIALS",
+            ),
             role=APIRole(str(selected_role).strip().lower()),
             oidc_issuer=values.get("GOST_THREAD_OIDC_ISSUER"),
             oidc_audience=values.get("GOST_THREAD_OIDC_AUDIENCE"),
@@ -343,6 +507,62 @@ class APISettings:
             oidc_scope=values.get(
                 "GOST_THREAD_OIDC_SCOPE",
                 DEFAULT_OIDC_SCOPE,
+            ),
+            oidc_client_id=values.get("GOST_THREAD_OIDC_CLIENT_ID"),
+            oidc_client_secret=values.get(
+                "GOST_THREAD_OIDC_CLIENT_SECRET"
+            ),
+            oidc_redirect_uri=values.get(
+                "GOST_THREAD_OIDC_REDIRECT_URI"
+            ),
+            oidc_post_logout_redirect_uri=values.get(
+                "GOST_THREAD_OIDC_POST_LOGOUT_REDIRECT_URI"
+            ),
+            oidc_token_endpoint_auth_method=values.get(
+                "GOST_THREAD_OIDC_TOKEN_ENDPOINT_AUTH_METHOD",
+                DEFAULT_OIDC_TOKEN_ENDPOINT_AUTH_METHOD,
+            ),
+            session_cookie_name=values.get(
+                "GOST_THREAD_SESSION_COOKIE_NAME",
+                DEFAULT_SESSION_COOKIE_NAME,
+            ),
+            session_cookie_secure=(
+                values.get("GOST_THREAD_SESSION_COOKIE_SECURE", "1")
+                .strip()
+                .lower()
+                in {"1", "true", "yes", "on"}
+            ),
+            session_cookie_same_site=values.get(
+                "GOST_THREAD_SESSION_COOKIE_SAME_SITE",
+                DEFAULT_SESSION_COOKIE_SAME_SITE,
+            ),
+            session_cookie_domain=values.get(
+                "GOST_THREAD_SESSION_COOKIE_DOMAIN"
+            ),
+            session_cookie_path=values.get(
+                "GOST_THREAD_SESSION_COOKIE_PATH",
+                DEFAULT_SESSION_COOKIE_PATH,
+            ),
+            session_ttl_seconds=int(
+                values.get(
+                    "GOST_THREAD_SESSION_TTL_SECONDS",
+                    str(DEFAULT_SESSION_TTL_SECONDS),
+                )
+            ),
+            session_idle_ttl_seconds=int(
+                values.get(
+                    "GOST_THREAD_SESSION_IDLE_TTL_SECONDS",
+                    str(DEFAULT_SESSION_IDLE_TTL_SECONDS),
+                )
+            ),
+            session_refresh_leeway_seconds=int(
+                values.get(
+                    "GOST_THREAD_SESSION_REFRESH_LEEWAY_SECONDS",
+                    str(DEFAULT_SESSION_REFRESH_LEEWAY_SECONDS),
+                )
+            ),
+            session_encryption_key=values.get(
+                "GOST_THREAD_SESSION_ENCRYPTION_KEY"
             ),
             gateway_url=values.get("GOST_THREAD_GATEWAY_URL"),
             gateway_enrollment_code=values.get(
@@ -428,6 +648,7 @@ class APISettings:
             use_sudo=config.use_sudo if use_sudo is None else use_sudo,
             api_token=config.api_token,
             cors_origins=config.cors_origins,
+            cors_allow_credentials=config.cors_allow_credentials,
             role=role,
             oidc_issuer=config.oidc.issuer,
             oidc_audience=config.oidc.audience,
@@ -437,6 +658,34 @@ class APISettings:
             oidc_required_roles=config.oidc.required_roles,
             oidc_authorized_party=config.oidc.authorized_party,
             oidc_scope=config.oidc.scope,
+            oidc_client_id=config.oidc.client_id or None,
+            oidc_client_secret=config.oidc.client_secret or None,
+            oidc_redirect_uri=config.oidc.redirect_uri or None,
+            oidc_post_logout_redirect_uri=(
+                config.oidc.post_logout_redirect_uri or None
+            ),
+            oidc_token_endpoint_auth_method=(
+                config.oidc.token_endpoint_auth_method
+            ),
+            session_cookie_name=config.gateway.session.cookie_name,
+            session_cookie_secure=config.gateway.session.cookie_secure,
+            session_cookie_same_site=(
+                config.gateway.session.cookie_same_site
+            ),
+            session_cookie_domain=(
+                config.gateway.session.cookie_domain or None
+            ),
+            session_cookie_path=config.gateway.session.cookie_path,
+            session_ttl_seconds=config.gateway.session.ttl_seconds,
+            session_idle_ttl_seconds=(
+                config.gateway.session.idle_ttl_seconds
+            ),
+            session_refresh_leeway_seconds=(
+                config.gateway.session.refresh_leeway_seconds
+            ),
+            session_encryption_key=(
+                config.gateway.session.encryption_key or None
+            ),
             gateway_url=(
                 node_auth.gateway_url
                 if role is APIRole.NODE and node_auth is not None
@@ -462,6 +711,20 @@ class APISettings:
             ),
             signature_max_age=config.signature_max_age,
             timeout=config.timeout if timeout is None else timeout,
+        )
+
+    @property
+    def oidc_bff_configured(self) -> bool:
+        """Return whether the interactive Gateway Cookie session is usable."""
+
+        return (
+            self.role is APIRole.GATEWAY
+            and self.oidc_issuer is not None
+            and self.oidc_audience is not None
+            and self.oidc_client_id is not None
+            and self.oidc_redirect_uri is not None
+            and self.session_encryption_key is not None
+            and len(self.session_encryption_key.encode("utf-8")) >= 32
         )
 
     def miner_layout(self, environ: Mapping[str, str] | None = None) -> PathLayout:
