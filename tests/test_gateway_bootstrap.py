@@ -28,7 +28,7 @@ class GatewayBootstrapTests(unittest.TestCase):
             self.config_file,
         )
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
-        document["api"]["role"] = "gateway"
+        document["api"]["gateway"]["enabled"] = True
         self.config_file.write_text(
             tomli_w.dumps(document),
             encoding="utf-8",
@@ -46,13 +46,13 @@ class GatewayBootstrapTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            updated["api"]["gateway"]["enrollment_code"],
+            updated["api"]["enrollment"]["code"],
             "shared-" + "x" * 32,
         )
 
     def test_existing_key_is_never_replaced(self) -> None:
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
-        document["api"]["gateway"]["enrollment_code"] = "existing-" + "y" * 32
+        document["api"]["enrollment"]["code"] = "existing-" + "y" * 32
 
         updated = ensure_gateway_enrollment_code(
             document,
@@ -60,15 +60,15 @@ class GatewayBootstrapTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            updated["api"]["gateway"]["enrollment_code"],
+            updated["api"]["enrollment"]["code"],
             "existing-" + "y" * 32,
         )
 
-    def test_non_gateway_document_is_rejected(self) -> None:
+    def test_missing_gateway_section_is_rejected(self) -> None:
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
-        document["api"]["role"] = "standalone"
+        document["api"].pop("gateway")
 
-        with self.assertRaisesRegex(ConfigValidationError, "role=gateway"):
+        with self.assertRaisesRegex(ConfigValidationError, "api.gateway"):
             ensure_gateway_enrollment_code(document)
 
 

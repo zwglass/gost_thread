@@ -1,4 +1,4 @@
-schema_version = 1
+schema_version = 2
 
 [app]
 role = "client"
@@ -8,13 +8,12 @@ github_api = "https://api.github.com"
 timeout_seconds = 30
 
 [api]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 8765
 log_level = "info"
 access_log = true
-ssl_certfile = "/etc/gost-thread/tls/gateway.crt"
-ssl_keyfile = "/etc/gost-thread/tls/gateway.key"
-role = "standalone"
+ssl_certfile = ""
+ssl_keyfile = ""
 use_sudo = false
 systemctl = ""
 timeout = 60
@@ -23,11 +22,38 @@ cors_origins = ["*"]
 cors_allow_credentials = false
 api_token = ""
 
-[api.oidc]
+[api.enrollment]
+code = ""
+
+[api.node]
+enabled = false
+host = "127.0.0.1"
+port = 8765
+ssl_certfile = ""
+ssl_keyfile = ""
+gateway_url = ""
+gateway_ca_bundle = ""
+advertised_host = ""
+advertised_endpoint = ""
+allowed_gateway_sources = []
+
+[api.gateway]
+enabled = false
+host = "0.0.0.0"
+port = 8766
+ssl_certfile = "/etc/gost-thread/tls/gateway.crt"
+ssl_keyfile = "/etc/gost-thread/tls/gateway.key"
+public_url = ""
+status_poll_seconds = 10
+signing_key = ""
+allowed_node_hosts = []
+allow_node_http = false
+
+[api.gateway.oidc]
 issuer = ""
 audience = ""
 jwks_url = ""
-ca_bundle = "/etc/gost-thread/tls/caddy-root.crt"
+ca_bundle = "/etc/gost-thread/tls/caddy-local-ca.crt"
 algorithms = ["RS256"]
 roles_claim = "groups"
 required_roles = []
@@ -38,16 +64,6 @@ client_secret = ""
 redirect_uri = ""
 post_logout_redirect_uri = ""
 token_endpoint_auth_method = "none"
-
-[api.gateway]
-url = ""
-enrollment_code = ""
-advertised_endpoint = ""
-status_poll_seconds = 10
-signing_key = ""
-allowed_node_hosts = []
-allowed_gateway_sources = []
-allow_node_http = false
 
 [api.gateway.session]
 cookie_name = "__Host-gost_session"

@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=@PYTHON@ -m gost_thread api serve --no-sudo
+ExecStart=@PYTHON@ -m gost_thread api serve --node --no-sudo --config "@CONFIG_FILE@"
 Restart=on-failure
 RestartSec=3
 

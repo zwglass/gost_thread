@@ -21,11 +21,10 @@ httpx
 [api]
 host = "127.0.0.1"
 port = 8765
-log_level = "info"
-access_log = true
 ssl_certfile = ""
 ssl_keyfile = ""
-role = "standalone"
+log_level = "info"
+access_log = true
 use_sudo = false
 api_token = "dev-token"
 cors_origins = ["*"]
@@ -34,7 +33,7 @@ cors_origins = ["*"]
 然后启动：
 
 ```bash
-sudo .venv/bin/gost-thread api serve
+sudo .venv/bin/gost-thread api serve --standalone
 ```
 
 启动后：
@@ -255,7 +254,8 @@ HTTP 状态码：
 
 网关角色会后台签名请求每个活动节点的 `/api/v1/status`，并将结果保存在
 gateway 数据库中。共享前端只调用 auth_gateway，不直接访问节点 API。节点
-endpoint、共享引导密钥和状态轮询间隔均来自 `[api.gateway]` 配置。
+endpoint 和共享引导密钥来自 `[api.node]` 与 `[api.enrollment]`；状态轮询间隔
+来自 `[api.gateway]`。
 
 ## 6. curl 示例
 
@@ -405,7 +405,7 @@ HTTP API 会修改 `/etc`、矿工目录和 systemd 状态。生产部署建议�
 6. 不要把 token、钱包或密码写入访问日志。
 7. 生产环境通过 `api.cors_origins` 设置明确的前端来源白名单。
 8. 节点通过 HTTPS 和网关签名通信，只允许网关访问节点 API。
-9. 节点可通过 `api.gateway.allowed_gateway_sources` 设置直连来源 IP/CIDR
+9. 节点可通过 `api.node.allowed_gateway_sources` 设置直连来源 IP/CIDR
    白名单；这是 HMAC 认证之外的第二层防护。
 
 systemd 示例：
@@ -418,7 +418,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/gost_thread
-ExecStart=/opt/gost_thread/.venv/bin/gost-thread api serve --no-sudo
+ExecStart=/opt/gost_thread/.venv/bin/gost-thread api serve --node --no-sudo
 Restart=on-failure
 RestartSec=3
 
@@ -426,8 +426,9 @@ RestartSec=3
 WantedBy=multi-user.target
 ```
 
-监听地址、端口、Token、OIDC 和 CORS 均来自 `/etc/gost-thread/config.toml`
-的 `[api]` 段。文件包含 Token 和签名密钥，权限必须设置为 `0600`。
+监听地址和端口来自 `[api.node]` 或 `[api.gateway]`，通用 Token、OIDC 和 CORS
+配置来自 `/etc/gost-thread/config.toml`。文件包含 Token 和签名密钥，权限必须
+设置为 `0600`。
 
 ## 9. 当前限制
 

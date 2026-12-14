@@ -10,6 +10,7 @@ from pathlib import Path
 
 import tomli_w
 
+from gost_thread.config.model import migrate_app_document_v1_to_v2
 from gost_thread.base_utils.config_store import (
     ConfigFileNotFoundError,
     ConfigParseError,
@@ -354,6 +355,7 @@ class ConfigUpdaterTests(unittest.TestCase):
             root_config=root_config,
             user_config=runtime_config,
             target="user",
+            target_version=1,
             mutation=lambda document: {
                 **document,
                 "api": {
@@ -384,6 +386,51 @@ class ConfigUpdaterTests(unittest.TestCase):
         self.assertEqual(project_config.stat().st_mode & 0o777, 0o640)
         self.assertEqual(runtime_config.stat().st_mode & 0o777, 0o600)
 
+    def test_v1_api_role_fields_migrate_to_v2_sections(self) -> None:
+        self.write_config(
+            {
+                "schema_version": 1,
+                "api": {
+                    "host": "0.0.0.0",
+                    "port": 8766,
+                    "role": "gateway",
+                    "ssl_certfile": "tls/server.crt",
+                    "ssl_keyfile": "tls/server.key",
+                    "oidc": {"issuer": "https://id.example"},
+                    "gateway": {
+                        "url": "https://gateway.example:8766",
+                        "enrollment_code": "shared-" + "x" * 32,
+                        "signing_key": "s" * 32,
+                        "allowed_node_hosts": ["127.0.0.1"],
+                    },
+                },
+            }
+        )
+        updater = ConfigUpdater(
+            self.store,
+            {"schema_version": 2},
+            migrations={
+                1: MigrationStep(migrate_app_document_v1_to_v2),
+            },
+        )
+
+        result = updater.update()
+
+        self.assertEqual(result.previous_version, 1)
+        self.assertEqual(result.current_version, 2)
+        api = result.document["api"]
+        self.assertNotIn("role", api)
+        self.assertTrue(api["gateway"]["enabled"])
+        self.assertEqual(
+            api["gateway"]["public_url"],
+            "https://gateway.example:8766",
+        )
+        self.assertEqual(
+            api["enrollment"]["code"],
+            "shared-" + "x" * 32,
+        )
+        self.assertNotIn("enrollment_code", api["gateway"])
+
     def test_update_uses_runtime_config_when_project_source_is_missing(
         self,
     ) -> None:
@@ -400,6 +447,7 @@ class ConfigUpdaterTests(unittest.TestCase):
             root_config=root_config,
             user_config=runtime_config,
             target="user",
+            target_version=1,
             mutation=lambda document: {
                 **document,
                 "app": {"role": "server"},
@@ -431,6 +479,7 @@ class ConfigUpdaterTests(unittest.TestCase):
             root_config=root_config,
             user_config=runtime_config,
             target="user",
+            target_version=1,
             copy_file=lambda source, destination: copies.append(
                 (source, destination)
             ),

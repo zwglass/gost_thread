@@ -25,7 +25,7 @@ from .config_store import (
     ConfigUpdateError,
 )
 
-APP_CONFIG_VERSION: Final = 1
+APP_CONFIG_VERSION: Final = 2
 CONFIG_VERSION_KEY: Final = "schema_version"
 
 ConfigMigration = Callable[[ConfigDocument], Mapping[str, Any]]
@@ -108,32 +108,44 @@ class ConfigUpdater:
         store: ConfigStore,
         defaults: Mapping[str, Any],
         *,
-        target_version: int = APP_CONFIG_VERSION,
+        target_version: int | None = None,
         migrations: Mapping[int, MigrationStep | ConfigMigration] | None = None,
         version_key: str = CONFIG_VERSION_KEY,
     ) -> None:
+        self.store = store
+        self.defaults = _copy_document(defaults, "defaults")
+        self.version_key = version_key
+        selected_target = target_version
+        if selected_target is None:
+            candidate = self.defaults.get(version_key, APP_CONFIG_VERSION)
+            selected_target = (
+                candidate
+                if isinstance(candidate, int)
+                and not isinstance(candidate, bool)
+                else APP_CONFIG_VERSION
+            )
         if (
-            isinstance(target_version, bool)
-            or not isinstance(target_version, int)
-            or target_version < 1
+            isinstance(selected_target, bool)
+            or not isinstance(selected_target, int)
+            or selected_target < 1
         ):
             raise InvalidConfigVersionError(
-                f"target_version must be a positive integer: {target_version!r}"
+                f"target_version must be a positive integer: {selected_target!r}"
             )
         if not version_key or "." in version_key:
             raise InvalidConfigVersionError(
                 f"version_key must be one non-empty TOML key: {version_key!r}"
             )
 
-        self.store = store
-        self.defaults = _copy_document(defaults, "defaults")
-        self.target_version = target_version
-        self.version_key = version_key
-        default_version = self.defaults.get(self.version_key, target_version)
-        if default_version != target_version:
+        self.target_version = selected_target
+        default_version = self.defaults.get(
+            self.version_key,
+            selected_target,
+        )
+        if default_version != selected_target:
             raise InvalidConfigVersionError(
                 f"defaults {self.version_key} must equal target_version "
-                f"{target_version}: {default_version!r}"
+                f"{selected_target}: {default_version!r}"
             )
         self._migrations = {
             _validate_source_version(source): (
@@ -247,7 +259,7 @@ def migrate_user_config(
     store: ConfigStore,
     defaults: Mapping[str, Any],
     *,
-    target_version: int = APP_CONFIG_VERSION,
+    target_version: int | None = None,
     migrations: Mapping[int, MigrationStep | ConfigMigration] | None = None,
     create_if_missing: bool = True,
     dry_run: bool = False,
@@ -274,6 +286,7 @@ def update(
     target: ConfigTarget = "auto",
     defaults: Mapping[str, Any] | None = None,
     migrations: Mapping[int, MigrationStep | ConfigMigration] | None = None,
+    target_version: int | None = None,
     mutation: ConfigMutation | None = None,
     backup_dir: str | Path | None = None,
     copy_file: ConfigFileCopier | None = None,
@@ -312,7 +325,13 @@ def update(
         return None
 
     selected_defaults = (
-        {"schema_version": APP_CONFIG_VERSION}
+        {
+            "schema_version": (
+                target_version
+                if target_version is not None
+                else APP_CONFIG_VERSION
+            )
+        }
         if defaults is None
         else defaults
     )
@@ -326,6 +345,7 @@ def update(
             ),
         ),
         selected_defaults,
+        target_version=target_version,
         migrations=migrations,
     )
     metadata = source_config.stat()

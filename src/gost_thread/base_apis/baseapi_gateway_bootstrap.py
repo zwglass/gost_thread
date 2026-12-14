@@ -21,21 +21,24 @@ def ensure_gateway_enrollment_code(
     """Return a document with a valid shared enrollment key."""
 
     api = document.get("api")
-    if not isinstance(api, dict) or api.get("role") != "gateway":
-        raise ConfigValidationError(
-            "gateway enrollment key can only be prepared for role=gateway"
-        )
+    if not isinstance(api, dict):
+        raise ConfigValidationError("config.toml is missing [api]")
     gateway = api.get("gateway")
     if not isinstance(gateway, dict):
         raise ConfigValidationError(
-            "config.toml must contain [api.gateway] for gateway role"
+            "config.toml must contain [api.gateway] to start the gateway"
         )
-    existing = gateway.get("enrollment_code")
+    enrollment = api.get("enrollment")
+    existing = (
+        enrollment.get("code")
+        if isinstance(enrollment, dict)
+        else gateway.get("enrollment_code")
+    )
     if isinstance(existing, str) and existing.strip():
         selected = existing.strip()
         if len(selected) < 32:
             raise ConfigValidationError(
-                "api.gateway.enrollment_code must contain at least 32 characters"
+                "api.enrollment.code must contain at least 32 characters"
             )
         return document
 
@@ -45,11 +48,9 @@ def ensure_gateway_enrollment_code(
             "generated gateway enrollment key must contain at least 32 characters"
         )
     updated: dict[str, Any] = copy.deepcopy(document)
-    updated_api = updated.get("api")
-    if not isinstance(updated_api, dict):
-        raise ConfigValidationError("config.toml is missing [api]")
-    updated_gateway = updated_api.get("gateway")
-    if not isinstance(updated_gateway, dict):
-        raise ConfigValidationError("config.toml is missing [api.gateway]")
-    updated_gateway["enrollment_code"] = generated
+    updated_api = updated["api"]
+    updated_enrollment = updated_api.setdefault("enrollment", {})
+    if not isinstance(updated_enrollment, dict):
+        raise ConfigValidationError("config.toml:api.enrollment must be a table")
+    updated_enrollment["code"] = generated
     return updated

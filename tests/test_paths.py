@@ -182,6 +182,30 @@ class PathLayoutTests(unittest.TestCase):
                 root / "custom/node-auth.toml",
             )
 
+    def test_explicit_config_file_uses_its_own_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base = PathLayout.from_environment(
+                environ={
+                    "GOST_THREAD_SCOPE": "user",
+                    "GOST_THREAD_CONFIG_DIR": str(root / "default"),
+                }
+            )
+            explicit = root / "gateway/gateway.toml"
+
+            selected = base.with_config_file(explicit)
+
+            self.assertEqual(selected.config_file, explicit)
+            self.assertEqual(selected.config_dir, explicit.parent)
+            self.assertEqual(
+                selected.node_auth_file,
+                explicit.parent / "node-auth.toml",
+            )
+            self.assertEqual(
+                selected.runtime_state_file,
+                explicit.parent / "runtime.toml",
+            )
+
     def test_new_miner_override_wins_over_legacy_variable(self) -> None:
         with (
             tempfile.TemporaryDirectory() as first,

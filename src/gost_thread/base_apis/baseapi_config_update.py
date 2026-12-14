@@ -15,6 +15,7 @@ from gost_thread.base_utils.config_update import (
     update as update_config_files,
 )
 from gost_thread.base_utils.paths import AppScope, PathLayout
+from gost_thread.config.model import migrate_app_document_v1_to_v2
 
 
 def update_config(
@@ -27,6 +28,7 @@ def update_config(
     user_layout: PathLayout | None = None,
     defaults: Mapping[str, Any] | None = None,
     migrations: Mapping[int, MigrationStep | ConfigMigration] | None = None,
+    target_version: int | None = None,
     mutation: ConfigMutation | None = None,
     copy_file: ConfigFileCopier | None = None,
     create_if_missing: bool = False,
@@ -50,6 +52,11 @@ def update_config(
         )
     root_config = root_layout.config_file
     user_config = user_layout.config_file
+    if target_layout is None:
+        if target.scope is AppScope.SYSTEM:
+            root_config = current.config_file
+        else:
+            user_config = current.config_file
     if target_config is not None:
         if target.scope is AppScope.SYSTEM:
             root_config = Path(target_config)
@@ -62,6 +69,14 @@ def update_config(
     )
     if not selected_project_config.is_file():
         selected_project_config = current.config_file
+    selected_migrations = migrations
+    if selected_migrations is None:
+        selected_migrations = {
+            1: MigrationStep(
+                migrate_app_document_v1_to_v2,
+                "migrate API role fields to api.node/api.gateway",
+            )
+        }
 
     return update_config_files(
         project_config=selected_project_config,
@@ -69,7 +84,8 @@ def update_config(
         user_config=user_config,
         target="root" if target.scope is AppScope.SYSTEM else "user",
         defaults=defaults,
-        migrations=migrations,
+        migrations=selected_migrations,
+        target_version=target_version,
         mutation=mutation,
         backup_dir=current.backups_dir,
         copy_file=copy_file,

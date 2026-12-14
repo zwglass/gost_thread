@@ -37,6 +37,7 @@ from gost_thread.base_apis.baseapi_install_miners import (
 )
 from gost_thread.base_apis.baseapi_manage_services import manage_service
 from gost_thread.base_apis.baseapi_node_runtime import (
+    GATEWAY_API_SERVICE,
     BaseApiNodeRuntime,
     ensure_node_enrollment,
 )
@@ -57,6 +58,7 @@ from gost_thread.base_apis.baseapi_status import (
     MINER_SERVICE,
     format_mining_status,
     get_mining_status,
+    query_service_status,
 )
 from gost_thread.base_apis.baseapi_stop_miners import stop_miner
 from gost_thread.base_apis.baseapi_switch_profile import (
@@ -68,6 +70,7 @@ from gost_thread.base_apis.baseapi_switch_profile import (
 from gost_thread.base_utils.config_store import CONFIG_FILE_MODE, ConfigStore
 from gost_thread.base_utils.paths import PathLayout
 from gost_thread.config import (
+    APIConfig,
     ConfigError,
     load_app_config,
     load_miner_catalog,
@@ -98,8 +101,11 @@ def _port(value: str) -> int:
 def _layout(args: argparse.Namespace | None = None) -> PathLayout:
     """Return the one process-wide path layout used by the CLI."""
 
-    del args
-    return PathLayout.current()
+    layout = PathLayout.current()
+    config_file = getattr(args, "config_file", None)
+    if config_file:
+        return layout.with_config_file(config_file)
+    return layout
 
 
 def _project_dir(args: argparse.Namespace | None = None) -> Path:
@@ -444,6 +450,11 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="do not prefix service-control commands with sudo",
     )
+    parser.add_argument(
+        "--config",
+        dest="config_file",
+        help="use an explicit TOML configuration file",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -762,6 +773,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--ssl-keyfile",
         help="override [api].ssl_keyfile for direct HTTPS",
     )
+    api_mode = api_serve.add_mutually_exclusive_group()
+    api_mode.add_argument(
+        "--node",
+        dest="api_role",
+        action="store_const",
+        const="node",
+        help="run the node API from api.node",
+    )
+    api_mode.add_argument(
+        "--gateway",
+        dest="api_role",
+        action="store_const",
+        const="gateway",
+        help="run the gateway API from api.gateway",
+    )
+    api_mode.add_argument(
+        "--standalone",
+        dest="api_role",
+        action="store_const",
+        const="standalone",
+        help="run the local standalone API",
+    )
     access_log = api_serve.add_mutually_exclusive_group()
     access_log.add_argument(
         "--access-log",
@@ -777,6 +810,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     api_serve.set_defaults(access_log=None)
     api_serve.set_defaults(handler=_command_api_serve)
+
+    for action in ("start", "stop"):
+        api_action = api_commands.add_parser(
+            action,
+            help=f"{action} one or both API services",
+        )
+        _add_common_options(api_action)
+        api_action.add_argument(
+            "target",
+            nargs="?",
+            choices=("node", "gateway", "all"),
+            default="all",
+        )
+        api_action.set_defaults(
+            handler=_command_api_action,
+            api_action=action,
+        )
+
+    api_status = api_commands.add_parser(
+        "status",
+        help="query node and gateway API service status",
+    )
+    _add_common_options(api_status)
+    api_status.set_defaults(handler=_command_api_status)
 
     gateway = commands.add_parser(
         "gateway",
@@ -816,6 +873,65 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gateway_enroll.set_defaults(handler=_command_gateway_enroll)
 
+    gateway_serve = gateway_commands.add_parser(
+        "serve",
+        help="start the gateway API in the foreground",
+    )
+    _add_common_options(gateway_serve)
+    gateway_serve.set_defaults(
+        handler=_command_api_serve,
+        api_role="gateway",
+        host=None,
+        port=None,
+        log_level=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        access_log=None,
+    )
+
+    node = commands.add_parser(
+        "node",
+        help="enroll or run this computer as a gateway node",
+    )
+    node_commands = node.add_subparsers(
+        dest="node_command",
+        required=True,
+    )
+    node_enroll = node_commands.add_parser(
+        "enroll",
+        help="enroll or refresh node credentials",
+    )
+    _add_common_options(node_enroll)
+    node_enroll.add_argument(
+        "--name",
+        help="display name shown by the gateway",
+    )
+    node_enroll.set_defaults(handler=_command_node_enroll)
+
+    node_serve = node_commands.add_parser(
+        "serve",
+        help="start the node API in the foreground",
+    )
+    _add_common_options(node_serve)
+    node_serve.set_defaults(
+        handler=_command_api_serve,
+        api_role="node",
+        host=None,
+        port=None,
+        log_level=None,
+        ssl_certfile=None,
+        ssl_keyfile=None,
+        access_log=None,
+    )
+
+    node_up = node_commands.add_parser(
+        "up",
+        help="enroll, start the node API, and optionally start the miner",
+    )
+    _add_common_options(node_up)
+    _add_miner_start_options(node_up)
+    node_up.set_defaults(handler=_command_node_up)
+
     config = commands.add_parser(
         "config",
         help="validate, show, or migrate TOML configuration",
@@ -837,6 +953,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(config_show)
     config_show.set_defaults(handler=_command_config_show)
+
+    config_migrate = config_commands.add_parser(
+        "migrate",
+        help="migrate configuration to the current schema",
+    )
+    _add_common_options(config_migrate)
+    config_migrate.set_defaults(handler=_command_config_migrate)
 
     run = commands.add_parser(
         "run",
@@ -1278,7 +1401,8 @@ def _command_miners_update(args: argparse.Namespace) -> int:
 
 def _command_miners_start(args: argparse.Namespace) -> int:
     layout = _layout(args)
-    _copy_project_config_files(layout)
+    if not getattr(args, "config_file", None):
+        _copy_project_config_files(layout)
     config_file = layout.config_file
     config = load_app_config(config_file)
     use_sudo = (
@@ -1290,39 +1414,7 @@ def _command_miners_start(args: argparse.Namespace) -> int:
             else True
         )
     )
-    if (
-        config.api.role != "node"
-        and (
-            config.api.gateway.enrollment_code.strip()
-            or config.api.gateway.advertised_endpoint.strip()
-        )
-    ):
-        raise ValueError(
-            "api.role must be node when gateway enrollment_code or "
-            "advertised_endpoint is configured"
-        )
-    node_enroller = None
-    api_runtime = None
-    if config.api.role == "node":
-        node_enroller = lambda: ensure_node_enrollment(
-            config,
-            config_dir=layout.config_dir,
-            backup_dir=layout.backups_dir,
-        )
-        api_runtime = BaseApiNodeRuntime(
-            config_dir=layout.config_dir,
-            project_dir=layout.project_dir,
-            api_host=config.api.host,
-            api_port=config.api.port,
-            scope=layout.scope.value,
-            systemd_dir=layout.systemd_dir,
-            systemctl_command=args.systemctl,
-            use_sudo=use_sudo,
-            timeout=_timeout(args, 30.0),
-        )
     result = BaseApiStartMiners(
-        api_runtime=api_runtime,
-        node_enroller=node_enroller,
         systemctl_command=args.systemctl,
         use_sudo=use_sudo,
         runtime_file=layout.runtime_state_file,
@@ -1527,18 +1619,29 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     from gost_thread.http_api.settings import APIRole
 
     path_layout = _layout(args)
-    _copy_project_config_files(path_layout)
+    if not getattr(args, "config_file", None):
+        _copy_project_config_files(path_layout)
     config_file = path_layout.config_file
     config = load_app_config(config_file)
-    if config.api.role == "gateway" and not config.api.gateway.enrollment_code.strip():
+    selected_role = _select_api_role(config.api, args)
+    if (
+        selected_role is APIRole.GATEWAY
+        and not config.api.enrollment.code.strip()
+        and not config.api.gateway.enrollment_code.strip()
+    ):
         update_config(
             path_layout,
+            project_config=(
+                path_layout.config_file
+                if getattr(args, "config_file", None)
+                else None
+            ),
             mutation=ensure_gateway_enrollment_code,
         )
         config = load_app_config(config_file)
     api_config = config.api
     node_auth = None
-    if api_config.role == "node":
+    if selected_role is APIRole.NODE:
         if not path_layout.node_auth_file.is_file():
             raise ValueError(
                 f"node role requires node credentials at "
@@ -1548,6 +1651,7 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     settings = APISettings.from_config(
         api_config,
         node_auth=node_auth,
+        role=selected_role,
         config_dir=path_layout.config_dir,
         project_dir=path_layout.project_dir,
         systemd_dir=path_layout.systemd_dir,
@@ -1558,20 +1662,16 @@ def _command_api_serve(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         layout=path_layout,
     )
-    host = args.host or api_config.host
-    port = args.port or api_config.port
+    host = args.host or settings.host
+    port = args.port or settings.port
     log_level = args.log_level or api_config.log_level
     access_log = (
         api_config.access_log
         if args.access_log is None
         else args.access_log
     )
-    ssl_certfile = (
-        args.ssl_certfile or api_config.ssl_certfile
-    ).strip()
-    ssl_keyfile = (
-        args.ssl_keyfile or api_config.ssl_keyfile
-    ).strip()
+    ssl_certfile = (args.ssl_certfile or settings.ssl_certfile).strip()
+    ssl_keyfile = (args.ssl_keyfile or settings.ssl_keyfile).strip()
     if bool(ssl_certfile) != bool(ssl_keyfile):
         raise ValueError(
             "ssl-certfile and ssl-keyfile must be configured together"
@@ -1618,7 +1718,210 @@ def _command_api_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _select_api_role(
+    api_config: APIConfig,
+    args: argparse.Namespace,
+):
+    from gost_thread.http_api.settings import APIRole
+
+    requested = getattr(args, "api_role", None)
+    if requested:
+        return APIRole(requested)
+    enabled: list[APIRole] = []
+    if api_config.node.enabled or api_config.role == "node":
+        enabled.append(APIRole.NODE)
+    if api_config.gateway.enabled or api_config.role == "gateway":
+        enabled.append(APIRole.GATEWAY)
+    if not enabled:
+        return APIRole.STANDALONE
+    if len(enabled) > 1:
+        raise ValueError(
+            "both api.node and api.gateway are enabled; use "
+            "`api serve --node` or `api serve --gateway`"
+        )
+    return enabled[0]
+
+
+def _api_roles_from_target(
+    config: APIConfig,
+    target: str,
+) -> tuple[str, ...]:
+    if target in {"node", "gateway"}:
+        return (target,)
+    roles: list[str] = []
+    if config.node.enabled or config.role == "node":
+        roles.append("node")
+    if config.gateway.enabled or config.role == "gateway":
+        roles.append("gateway")
+    if not roles:
+        raise ValueError(
+            "neither api.node nor api.gateway is enabled"
+        )
+    return tuple(roles)
+
+
+def _api_service_runtime(
+    *,
+    role: str,
+    config: APIConfig,
+    layout: PathLayout,
+    args: argparse.Namespace,
+) -> BaseApiNodeRuntime:
+    import ssl
+
+    import httpx
+
+    if role == "gateway":
+        host = config.gateway.host
+        port = config.gateway.port
+        certfile = config.gateway.ssl_certfile
+        keyfile = config.gateway.ssl_keyfile
+        template = GATEWAY_API_SERVICE
+        service = GATEWAY_API_SERVICE
+    else:
+        host = config.node.host
+        port = config.node.port
+        certfile = config.node.ssl_certfile
+        keyfile = config.node.ssl_keyfile
+        template = "gost-thread-api.service"
+        service = "gost-thread-api.service"
+    selected_certfile = Path(certfile).expanduser()
+    if certfile and not selected_certfile.is_absolute():
+        selected_certfile = layout.config_dir / selected_certfile
+
+    def health_probe(url: str) -> bool:
+        try:
+            if certfile:
+                context = ssl.create_default_context(
+                    cafile=str(selected_certfile)
+                )
+                response = httpx.get(
+                    url,
+                    timeout=2,
+                    follow_redirects=False,
+                    verify=context,
+                )
+            else:
+                response = httpx.get(
+                    url,
+                    timeout=2,
+                    follow_redirects=False,
+                )
+        except (OSError, httpx.HTTPError):
+            return False
+        return response.status_code == 200
+
+    use_sudo = (
+        False
+        if getattr(args, "no_sudo", False)
+        else (
+            config.use_sudo
+            if config.use_sudo is not None
+            else True
+        )
+    )
+    return BaseApiNodeRuntime(
+        config_dir=layout.config_dir,
+        config_file=layout.config_file,
+        project_dir=layout.project_dir,
+        api_host=host,
+        api_port=port,
+        scope=layout.scope.value,
+        systemd_dir=layout.systemd_dir,
+        systemctl_command=getattr(args, "systemctl", None),
+        use_sudo=use_sudo,
+        timeout=getattr(args, "timeout", None) or 30.0,
+        service_name=service,
+        service_template=template,
+        health_scheme=(
+            "https" if certfile and keyfile else "http"
+        ),
+        refresh_service=bool(getattr(args, "config_file", None)),
+        health_probe=health_probe,
+    )
+
+
+def _command_api_action(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    if not getattr(args, "config_file", None):
+        _copy_project_config_files(layout)
+    config = load_app_config(layout.config_file)
+    roles = _api_roles_from_target(config.api, args.target)
+    failures: list[str] = []
+    for role in roles:
+        if role == "gateway":
+            if not config.api.enrollment.code.strip():
+                update_config(
+                    layout,
+                    project_config=(
+                        layout.config_file
+                        if getattr(args, "config_file", None)
+                        else None
+                    ),
+                    mutation=ensure_gateway_enrollment_code,
+                )
+                config = load_app_config(layout.config_file)
+        runtime = _api_service_runtime(
+            role=role,
+            config=config.api,
+            layout=layout,
+            args=args,
+        )
+        error = (
+            runtime.start_api()
+            if getattr(args, "api_action") == "start"
+            else runtime.stop_api()
+        )
+        if error:
+            failures.append(error)
+    if failures:
+        print("; ".join(failures), file=sys.stderr)
+        return 1
+    print(
+        f"{getattr(args, 'api_action').capitalize()} "
+        f"API service(s): {', '.join(roles)}"
+    )
+    return 0
+
+
+def _command_api_status(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    service_names = (
+        "gost-thread-api.service",
+        GATEWAY_API_SERVICE,
+    )
+    statuses = [
+        query_service_status(
+            name,
+            systemctl_command=getattr(args, "systemctl", None),
+            timeout=getattr(args, "timeout", None) or 10.0,
+        )
+        for name in service_names
+    ]
+    if _wants_json(args):
+        _print_json([status.to_dict() for status in statuses])
+    else:
+        for status in statuses:
+            pid = (
+                f", pid={status.main_pid}"
+                if status.main_pid is not None
+                else ""
+            )
+            error = (
+                f", error={status.query_error}"
+                if status.query_error
+                else ""
+            )
+            print(
+                f"{status.name}: {status.active_state}/{status.sub_state} "
+                f"(load={status.load_state}{pid}{error})"
+            )
+    return 0
+
+
 def _command_gateway_enroll(args: argparse.Namespace) -> int:
+    import ssl
+
     import httpx
 
     layout = _layout(args)
@@ -1626,12 +1929,19 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
     config = load_app_config(config_file) if config_file.is_file() else None
     gateway_url = (
         args.gateway
-        or (config.api.gateway.url if config is not None else "")
+        or (
+            (
+                config.api.node.gateway_url
+                or config.api.gateway.url
+            )
+            if config is not None
+            else ""
+        )
         or ""
     ).strip().rstrip("/")
     if not gateway_url:
         raise ValueError(
-            "--gateway or api.gateway.url in config.toml is required"
+            "--gateway or api.node.gateway_url in config.toml is required"
         )
     if not gateway_url.startswith(("http://", "https://")):
         raise ValueError("gateway URL must use http:// or https://")
@@ -1639,6 +1949,14 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
         raise ValueError("gateway URL must not contain a newline")
     endpoint = args.endpoint.strip().rstrip("/")
     node_auth_file = layout.node_auth_file
+    verify: bool | ssl.SSLContext = True
+    if config is not None and config.api.node.gateway_ca_bundle.strip():
+        ca_path = Path(
+            config.api.node.gateway_ca_bundle
+        ).expanduser()
+        if not ca_path.is_absolute():
+            ca_path = layout.config_dir / ca_path
+        verify = ssl.create_default_context(cafile=str(ca_path))
     try:
         response = httpx.post(
             f"{gateway_url}/api/v1/gateway/enroll",
@@ -1649,6 +1967,7 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
             },
             timeout=30,
             follow_redirects=False,
+            verify=verify,
         )
         response.raise_for_status()
         payload = response.json()
@@ -1702,6 +2021,69 @@ def _command_gateway_enroll(args: argparse.Namespace) -> int:
     return 0
 
 
+def _command_node_enroll(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    if not getattr(args, "config_file", None):
+        _copy_project_config_files(layout)
+    config = load_app_config(layout.config_file)
+    result = ensure_node_enrollment(
+        config,
+        config_dir=layout.config_dir,
+        backup_dir=layout.backups_dir,
+        name=getattr(args, "name", None),
+    )
+    if _wants_json(args):
+        _print_json(
+            {
+                "node_id": result.node_id,
+                "gateway_url": result.gateway_url,
+                "node_auth_file": str(result.node_auth_file),
+                "enrolled": result.enrolled,
+            }
+        )
+    else:
+        print(f"Node: {result.node_id}")
+        print(f"Gateway: {result.gateway_url}")
+        print(f"Node authentication: {result.node_auth_file}")
+    return 0
+
+
+def _command_node_up(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    if not getattr(args, "config_file", None):
+        _copy_project_config_files(layout)
+    config = load_app_config(layout.config_file)
+    if not (config.api.node.enabled or config.api.role == "node"):
+        raise ValueError("api.node.enabled must be true for `node up`")
+    enrollment = ensure_node_enrollment(
+        config,
+        config_dir=layout.config_dir,
+        backup_dir=layout.backups_dir,
+    )
+    runtime = _api_service_runtime(
+        role="node",
+        config=config.api,
+        layout=layout,
+        args=args,
+    )
+    error = runtime.start_api()
+    if error:
+        raise ValueError(error)
+    if args.pool is not None or args.miner is not None or args.miner_arg:
+        return _command_miners_start(args)
+    if _wants_json(args):
+        _print_json(
+            {
+                "node_id": enrollment.node_id,
+                "enrolled": enrollment.enrolled,
+                "api_started": True,
+            }
+        )
+    else:
+        print(f"Node API started for {enrollment.node_id}")
+    return 0
+
+
 def _command_config_validate(args: argparse.Namespace) -> int:
     layout = _layout(args)
     config_file = layout.config_file
@@ -1714,7 +2096,7 @@ def _command_config_validate(args: argparse.Namespace) -> int:
     if node_auth_path.is_file():
         load_node_auth(node_auth_path)
         loaded.append(str(node_auth_path))
-    elif config.api.role == "node":
+    elif config.api.node.enabled or config.api.role == "node":
         raise ConfigError(
             f"node role requires node credentials at {node_auth_path}"
         )
@@ -1744,6 +2126,34 @@ def _command_config_show(args: argparse.Namespace) -> int:
         _print_json(data)
     else:
         print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _command_config_migrate(args: argparse.Namespace) -> int:
+    layout = _layout(args)
+    result = update_config(
+        layout,
+        project_config=(
+            layout.config_file
+            if getattr(args, "config_file", None)
+            else None
+        ),
+    )
+    if result is None:
+        raise ConfigError(
+            f"configuration file not found: {layout.config_file}"
+        )
+    if _wants_json(args):
+        _print_json(result.summary())
+    else:
+        print(f"Status: {result.status.value}")
+        print(f"Configuration: {result.config_file}")
+        print(
+            f"Schema: {result.previous_version} -> "
+            f"{result.current_version}"
+        )
+        if result.backup_file is not None:
+            print(f"Backup: {result.backup_file}")
     return 0
 
 

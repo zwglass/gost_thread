@@ -71,11 +71,19 @@ sudo uv run gost-thread services restart gost-client.service
 
 ## Identity Gateway
 
-The gateway role and `api serve` launch options are read from the `[api]`
-section of `config.toml`. Command-line options remain explicit overrides.
-Nodes normally enroll during `miners start` with the shared
-`api.gateway.enrollment_code` and `api.gateway.advertised_endpoint` values
-from `config.toml`.
+Gateway and node listener settings are read from `[api.gateway]` and
+`[api.node]`. The shared enrollment key is stored once in
+`[api.enrollment].code`. API mode is selected explicitly:
+
+```bash
+uv run gost-thread api serve --gateway
+uv run gost-thread api serve --node
+uv run gost-thread api start all
+```
+
+`miner start`, `miners start`, and the top-level `start` command only manage
+GOST and the miner. Node enrollment and API startup use `node up`, `node
+enroll`, or `node serve`.
 
 The explicit compatibility command can still enroll one computer:
 

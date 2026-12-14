@@ -24,6 +24,7 @@ from gost_thread.config import (
     redact_document,
     validate_app_document,
 )
+from gost_thread.http_api import APISettings
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,13 +71,8 @@ class TomlConfigurationTests(unittest.TestCase):
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
         document["api"].update(
             {
-                "host": "0.0.0.0",
-                "port": 8766,
                 "log_level": "debug",
                 "access_log": False,
-                "ssl_certfile": "tls/fullchain.pem",
-                "ssl_keyfile": "tls/key.pem",
-                "role": "gateway",
                 "use_sudo": False,
                 "systemctl": "/usr/bin/systemctl",
                 "timeout": 45,
@@ -85,7 +81,20 @@ class TomlConfigurationTests(unittest.TestCase):
                 "cors_allow_credentials": True,
             }
         )
-        document["api"]["oidc"].update(
+        document["api"]["gateway"].update(
+            {
+                "enabled": True,
+                "host": "0.0.0.0",
+                "port": 8766,
+                "ssl_certfile": "tls/fullchain.pem",
+                "ssl_keyfile": "tls/key.pem",
+                "public_url": "https://gateway.example.com",
+                "status_poll_seconds": 15,
+                "signing_key": "x" * 32,
+                "allowed_node_hosts": ["10.0.0.21", "10.0.0.22:8765"],
+            }
+        )
+        document["api"]["gateway"]["oidc"].update(
             {
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
@@ -101,28 +110,29 @@ class TomlConfigurationTests(unittest.TestCase):
                 "token_endpoint_auth_method": "client_secret_basic",
             }
         )
-        document["api"]["gateway"].update(
+        document["api"]["gateway"]["session"].update(
             {
-                "url": "https://gateway.example.com",
-                "enrollment_code": "shared-bootstrap-key-" + "y" * 32,
-                "advertised_endpoint": "https://10.0.0.21:8765",
-                "status_poll_seconds": 15,
-                "signing_key": "x" * 32,
-                "allowed_node_hosts": ["10.0.0.21", "10.0.0.22:8765"],
-                "allowed_gateway_sources": [
-                    "10.0.0.20",
-                    "10.1.0.0/24",
-                ],
-                "session": {
-                    "cookie_name": "__Host-gost_session",
-                    "cookie_secure": True,
-                    "cookie_same_site": "none",
-                    "ttl_seconds": 7200,
-                    "idle_ttl_seconds": 900,
-                    "refresh_leeway_seconds": 30,
-                    "encryption_key": "session-encryption-key-" + "z" * 32,
-                },
+                "cookie_name": "__Host-gost_session",
+                "cookie_secure": True,
+                "cookie_same_site": "none",
+                "ttl_seconds": 7200,
+                "idle_ttl_seconds": 900,
+                "refresh_leeway_seconds": 30,
+                "encryption_key": "session-encryption-key-" + "z" * 32,
             }
+        )
+        document["api"]["node"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8765,
+                "gateway_url": "https://gateway.example.com",
+                "advertised_endpoint": "https://10.0.0.21:8765",
+                "allowed_gateway_sources": ["127.0.0.1"],
+            }
+        )
+        document["api"]["enrollment"]["code"] = (
+            "shared-bootstrap-key-" + "y" * 32
         )
         self.config_file.write_text(
             tomli_w.dumps(document),
@@ -131,13 +141,16 @@ class TomlConfigurationTests(unittest.TestCase):
 
         config = load_app_config(self.config_file)
 
-        self.assertEqual(config.api.host, "0.0.0.0")
-        self.assertEqual(config.api.port, 8766)
+        self.assertEqual(config.api.gateway.host, "0.0.0.0")
+        self.assertEqual(config.api.gateway.port, 8766)
         self.assertEqual(config.api.log_level, "debug")
         self.assertFalse(config.api.access_log)
-        self.assertEqual(config.api.ssl_certfile, "tls/fullchain.pem")
-        self.assertEqual(config.api.ssl_keyfile, "tls/key.pem")
-        self.assertEqual(config.api.role, "gateway")
+        self.assertEqual(
+            config.api.gateway.ssl_certfile,
+            "tls/fullchain.pem",
+        )
+        self.assertEqual(config.api.gateway.ssl_keyfile, "tls/key.pem")
+        self.assertTrue(config.api.gateway.enabled)
         self.assertFalse(config.api.use_sudo)
         self.assertEqual(config.api.systemctl, "/usr/bin/systemctl")
         self.assertEqual(config.api.timeout, 45)
@@ -180,7 +193,16 @@ class TomlConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             config.api.gateway.allowed_gateway_sources,
-            ("10.0.0.20", "10.1.0.0/24"),
+            ("127.0.0.1",),
+        )
+        self.assertTrue(config.api.node.enabled)
+        self.assertEqual(
+            config.api.node.gateway_url,
+            "https://gateway.example.com",
+        )
+        self.assertEqual(
+            config.api.enrollment.code,
+            "shared-bootstrap-key-" + "y" * 32,
         )
         shown = json.dumps(redact_document(config.document))
         self.assertNotIn("x" * 32, shown)
@@ -192,13 +214,61 @@ class TomlConfigurationTests(unittest.TestCase):
         document = tomllib.loads(
             self.config_file.read_text(encoding="utf-8")
         )
-        document["api"]["ssl_certfile"] = "tls/fullchain.pem"
+        document["api"]["node"]["ssl_certfile"] = "tls/fullchain.pem"
 
         with self.assertRaisesRegex(
             ValueError,
-            "ssl_certfile and .*ssl_keyfile",
+            "node.ssl_certfile and .*node.ssl_keyfile",
         ):
             validate_app_document(document)
+
+    def test_one_config_builds_independent_node_and_gateway_settings(
+        self,
+    ) -> None:
+        document = tomllib.loads(
+            self.config_file.read_text(encoding="utf-8")
+        )
+        document["api"]["node"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8765,
+                "gateway_url": "https://gateway.example:8766",
+                "advertised_endpoint": "",
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "enabled": True,
+                "host": "0.0.0.0",
+                "port": 8766,
+                "ssl_certfile": "",
+                "ssl_keyfile": "",
+            }
+        )
+        document["api"]["gateway"]["oidc"]["ca_bundle"] = ""
+        document["api"]["enrollment"]["code"] = "shared-" + "x" * 32
+        config = validate_app_document(document)
+
+        node = APISettings.from_config(
+            config.api,
+            role="node",
+            config_dir=self.root,
+        )
+        gateway = APISettings.from_config(
+            config.api,
+            role="gateway",
+            config_dir=self.root,
+        )
+
+        self.assertEqual(node.role.value, "node")
+        self.assertEqual((node.host, node.port), ("127.0.0.1", 8765))
+        self.assertEqual(
+            node.gateway_advertised_endpoint,
+            "http://127.0.0.1:8765",
+        )
+        self.assertEqual(gateway.role.value, "gateway")
+        self.assertEqual((gateway.host, gateway.port), ("0.0.0.0", 8766))
 
     def test_api_runtime_paths_are_rejected(self) -> None:
         for key, value in (
@@ -237,7 +307,7 @@ class TomlConfigurationTests(unittest.TestCase):
             json.dumps(redact_document(auth.document)),
         )
 
-    def test_api_node_section_is_rejected(self) -> None:
+    def test_api_node_section_rejects_node_credentials(self) -> None:
         document = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
         document["api"]["node"] = {
             "id": "node-123",

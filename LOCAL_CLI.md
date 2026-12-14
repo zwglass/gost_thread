@@ -61,18 +61,21 @@ zw ALL=(root) NOPASSWD: GOST_THREAD_SYSTEMCTL
 ## 配置要求
 
 Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
-`miners start` 动态生成的 `runtime.toml`。`config.toml` 缺失时直接报错，
-不会读取其它旧格式配置文件：
+`miners start` 动态生成的 `runtime.toml`。当前应用配置版本为 2；v1 中的
+`api.role` 和混合 `[api.gateway]` 字段会在更新时自动迁移为
+`[api.node]`、`[api.gateway]` 和 `[api.enrollment]`。`config.toml` 缺失时
+直接报错：
 
 ```bash
 .venv/bin/gost-thread config validate
 .venv/bin/gost-thread config show
+.venv/bin/gost-thread config migrate --config /etc/gost-thread/config.toml
 ```
 
 `config show` 默认遮蔽密码、钱包、relay 地址和敏感矿工参数。
 
-`install`、`services install`、`api serve`、`miners install`、
-`miners update` 和 `miners start` 都会检查项目的
+`install`、`services install`、`miners install`、`miners update` 和未显式指定
+配置文件的 `api serve`/`miners start` 会检查项目的
 `configs/config.toml` 和 `configs/miners.toml`。对应源文件存在时，
 `config.toml` 会通过 `baseapi_config_update.update_config` 解析路径并调用
 `config_update.update`，先更新项目源文件，再复制到 `PathLayout.config_file`；
@@ -80,6 +83,11 @@ Python 运行时读取用户维护的 `config.toml`、`miners.toml`，以及由
 `PathLayout.miners_catalog_file`。已有目标内容会被覆盖。
 `config.toml` 的复制权限为 `0600`，`miners.toml` 的复制权限为 `0644`。
 对应源文件不存在时不会执行复制。
+
+`api serve --config /path/to/node.toml`、`node up --config ...` 和
+`miners start --config ...` 使用显式文件及其所在目录，不再从项目
+`configs/config.toml` 覆盖目标配置；`node-auth.toml` 默认位于该配置文件同一
+目录。
 
 `config.toml`、`miners.toml` 和 `runtime.toml` 不接受 `bin`、`binary`、
 `workdir`、`ld_library_path` 或 `miners_dir`。GOST 路径由
@@ -263,7 +271,7 @@ uv run gost-thread miners install srbminer onezerominer
 # 安装缺失矿工，并更新已经安装的 GitHub 矿工
 uv run gost-thread miners install --all --update
 
-# root 用户安装缺失矿工 (建议使用root用户升级)
+# root 用户安装缺失矿工 (推荐使用root用户升级)
 sudo .venv/bin/gost-thread install --all --update
 ```
 
@@ -291,19 +299,44 @@ uv run gost-thread start \
   --miner-arg=--no-tui
 ```
 
-当 `config.toml` 使用 `api.role = "node"` 时，`miners start` 还会从配置读取：
+Node API 注册和启动与矿工启动相互独立。节点配置示例：
 
 ```toml
-[api.gateway]
-url = "https://10.0.0.20:8766"
-enrollment_code = "<共享引导密钥>"
-advertised_endpoint = "https://10.0.0.21:8765"
+[api.enrollment]
+code = "<共享引导密钥>"
+
+[api.node]
+enabled = true
+host = "127.0.0.1"
+port = 8765
+gateway_url = "https://10.0.0.20:8766"
+gateway_ca_bundle = "/etc/gost-thread/tls/gateway.crt"
+advertised_endpoint = ""
 allowed_gateway_sources = ["10.0.0.20"]
 ```
 
-它会先用共享引导密钥注册或刷新本机 endpoint，写入 `node-auth.toml`，然后
-安装、启动并检查 `gost-thread-api.service`，最后启动 GOST client 和矿工。
-共享引导密钥和 endpoint 不从命令行参数读取。
+`advertised_endpoint` 留空时会从 `host`、`port` 和 TLS 配置自动推导；监听
+`0.0.0.0` 或 `::` 时需额外设置 `advertised_host`。
+同机 Gateway 使用回环 HTTP 时需要设置
+`api.gateway.allow_node_http = true` 和
+`api.gateway.allowed_node_hosts = ["127.0.0.1"]`。
+
+注册并启动 Node API：
+
+```bash
+sudo .venv/bin/gost-thread node up
+```
+
+`node up` 也可以直接附加矿池和矿工参数：
+
+```bash
+sudo .venv/bin/gost-thread node up \
+  --pool peryn \
+  --miner onezerominer
+```
+
+`miners start` 或顶层 `start` 只管理 GOST client 和矿工，不读取 API 角色，
+也不会触发节点注册。
 
 停止并禁用矿工服务：
 
@@ -396,7 +429,6 @@ host = "127.0.0.1"
 port = 8765
 log_level = "info"
 access_log = true
-role = "standalone"
 use_sudo = false
 api_token = "dev-token"
 ```
@@ -404,11 +436,23 @@ api_token = "dev-token"
 然后启动：
 
 ```bash
-sudo .venv/bin/gost-thread api serve
+sudo .venv/bin/gost-thread api serve --standalone
+sudo .venv/bin/gost-thread api serve --gateway
+sudo .venv/bin/gost-thread api serve --standalone
 ```
 
 `--host`、`--port`、`--log-level` 和访问日志选项仍可用于临时覆盖
-`config.toml`。`api serve` 的配置路径由 `PathLayout` 解析，不接受路径参数。
+`config.toml`。`--config` 可以显式选择配置文件和对应配置目录。
+
+Node 和 Gateway 可以作为两个 systemd 服务独立启停：
+
+```bash
+sudo .venv/bin/gost-thread api start node
+sudo .venv/bin/gost-thread api start gateway
+sudo .venv/bin/gost-thread api start all
+sudo .venv/bin/gost-thread api status
+sudo .venv/bin/gost-thread api stop gateway
+```
 
 Swagger UI 位于 `http://127.0.0.1:8765/docs`。完整接口和安全说明见
 [HTTP_API.md](HTTP_API.md)。

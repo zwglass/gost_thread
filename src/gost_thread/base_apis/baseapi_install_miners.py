@@ -392,22 +392,13 @@ class BaseApiInstallMiners:
             else os.environ.get("GITHUB_TOKEN")
         )
         self.environment = os.environ if environ is None else environ
-        role = self.environment.get("GOST_THREAD_ROLE", "").strip().lower()
         explicit_source = (
             download_source
             if download_source is not None
             else self.environment.get("GOST_THREAD_MINER_DOWNLOAD_SOURCE")
         )
         if explicit_source is None or not str(explicit_source).strip():
-            explicit_source = (
-                MinerDownloadSource.GATEWAY
-                if role == "node"
-                else (
-                    MinerDownloadSource.GITHUB
-                    if role == "gateway"
-                    else MinerDownloadSource.AUTO
-                )
-            )
+            explicit_source = MinerDownloadSource.AUTO
         try:
             self.download_source = MinerDownloadSource(
                 str(explicit_source).strip().lower()
@@ -442,22 +433,10 @@ class BaseApiInstallMiners:
         if self.node_signing_key is not None:
             self.node_signing_key = self.node_signing_key.strip() or None
         if self.download_source is MinerDownloadSource.AUTO:
-            if role == "node":
-                self.download_source = MinerDownloadSource.GATEWAY
-            elif role == "gateway":
-                self.download_source = MinerDownloadSource.GITHUB
-            else:
-                self.download_source = (
-                    MinerDownloadSource.GATEWAY
-                    if self.gateway_url is not None
-                    else MinerDownloadSource.GITHUB
-                )
-        if (
-            role == "node"
-            and self.download_source is MinerDownloadSource.GITHUB
-        ):
-            raise ValueError(
-                "node role must use the identity gateway for GitHub miners"
+            self.download_source = (
+                MinerDownloadSource.GATEWAY
+                if self.gateway_url is not None
+                else MinerDownloadSource.GITHUB
             )
         selected_catalog = Path(
             catalog_file

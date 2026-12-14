@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Final
 
 from gost_thread.base_utils.paths import AppScope, PathLayout
-from gost_thread.config import APIConfig, NodeAuthConfig
+from gost_thread.base_utils.endpoint import derive_advertised_endpoint
+from gost_thread.config import APIConfig, APIOIDCConfig, NodeAuthConfig
 
 DEFAULT_HOST: Final = "127.0.0.1"
 DEFAULT_PORT: Final = 8765
@@ -127,6 +128,12 @@ class APISettings:
     scope: AppScope | None = None
     systemctl_command: str | None = None
     use_sudo: bool | None = None
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    log_level: str = "info"
+    access_log: bool = True
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
     api_token: str | None = None
     cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
     cors_allow_credentials: bool | None = None
@@ -637,6 +644,7 @@ class APISettings:
         config: APIConfig,
         *,
         node_auth: NodeAuthConfig | None = None,
+        role: APIRole | str | None = None,
         config_dir: str | os.PathLike[str] | None = None,
         project_dir: str | os.PathLike[str] | None = None,
         systemd_dir: str | os.PathLike[str] | None = None,
@@ -653,19 +661,81 @@ class APISettings:
         selected_project = Path(project_dir or selected_layout.project_dir)
         selected_config = Path(config_dir or selected_layout.config_dir)
         selected_scope = selected_layout.scope
-        role = APIRole(config.role)
+        if role is not None:
+            selected_role = APIRole(str(role).strip().lower())
+        else:
+            selected_role = APIRole(config.role)
+            if selected_role is APIRole.STANDALONE:
+                enabled_roles = [
+                    candidate
+                    for candidate, enabled in (
+                        (APIRole.NODE, config.node.enabled),
+                        (APIRole.GATEWAY, config.gateway.enabled),
+                    )
+                    if enabled
+                ]
+                if len(enabled_roles) == 1:
+                    selected_role = enabled_roles[0]
+                elif len(enabled_roles) > 1:
+                    raise ValueError(
+                        "multiple API roles are enabled; select node or gateway"
+                    )
+        node_config = config.node
+        gateway_config = config.gateway
+        enrollment_code = (
+            config.enrollment.code.strip()
+            or gateway_config.enrollment_code.strip()
+        )
+        oidc_config = (
+            config.oidc
+            if selected_role is APIRole.GATEWAY
+            else APIOIDCConfig()
+        )
+        if selected_role is APIRole.NODE:
+            host = node_config.host
+            port = node_config.port
+            gateway_url = (
+                node_config.gateway_url.strip()
+                or gateway_config.url.strip()
+            )
+            advertised_endpoint = derive_advertised_endpoint(
+                listen_host=node_config.host,
+                port=node_config.port,
+                tls_enabled=bool(
+                    node_config.ssl_certfile
+                    and node_config.ssl_keyfile
+                ),
+                advertised_host=node_config.advertised_host,
+                advertised_endpoint=node_config.advertised_endpoint,
+            )
+            allowed_sources = node_config.allowed_gateway_sources
+        elif selected_role is APIRole.GATEWAY:
+            host = gateway_config.host
+            port = gateway_config.port
+            gateway_url = (
+                gateway_config.public_url.strip()
+                or gateway_config.url.strip()
+            )
+            advertised_endpoint = ""
+            allowed_sources = ()
+        else:
+            host = config.host
+            port = config.port
+            gateway_url = gateway_config.url.strip()
+            advertised_endpoint = gateway_config.advertised_endpoint.strip()
+            allowed_sources = gateway_config.allowed_gateway_sources
         if (
-            role is APIRole.NODE
+            selected_role is APIRole.NODE
             and node_auth is not None
-            and config.gateway.url.strip()
-            and config.gateway.url.strip().rstrip("/")
+            and gateway_url
+            and gateway_url.rstrip("/")
             != node_auth.gateway_url.strip().rstrip("/")
         ):
             raise ValueError(
-                "node-auth gateway_url does not match api.gateway.url"
+                "node-auth gateway_url does not match "
+                "api.node.gateway_url"
             )
         path_layout = selected_layout
-        selected_ca_bundle = config.oidc.ca_bundle.strip()
         return cls(
             config_dir=selected_config,
             project_dir=selected_project,
@@ -679,34 +749,52 @@ class APISettings:
             )
             or None,
             use_sudo=config.use_sudo if use_sudo is None else use_sudo,
+            host=host,
+            port=port,
+            log_level=config.log_level,
+            access_log=config.access_log,
+            ssl_certfile=(
+                node_config.ssl_certfile
+                if selected_role is APIRole.NODE
+                else gateway_config.ssl_certfile
+                if selected_role is APIRole.GATEWAY
+                else config.ssl_certfile
+            ),
+            ssl_keyfile=(
+                node_config.ssl_keyfile
+                if selected_role is APIRole.NODE
+                else gateway_config.ssl_keyfile
+                if selected_role is APIRole.GATEWAY
+                else config.ssl_keyfile
+            ),
             api_token=config.api_token,
             cors_origins=config.cors_origins,
             cors_allow_credentials=config.cors_allow_credentials,
-            role=role,
-            oidc_issuer=config.oidc.issuer,
-            oidc_audience=config.oidc.audience,
-            oidc_jwks_url=config.oidc.jwks_url,
+            role=selected_role,
+            oidc_issuer=oidc_config.issuer,
+            oidc_audience=oidc_config.audience,
+            oidc_jwks_url=oidc_config.jwks_url,
             oidc_ca_bundle=(
                 _configured_file(
-                    selected_ca_bundle,
+                    oidc_config.ca_bundle.strip(),
                     selected_config,
                 )
-                if selected_ca_bundle
+                if oidc_config.ca_bundle.strip()
                 else None
             ),
-            oidc_algorithms=config.oidc.algorithms,
-            oidc_roles_claim=config.oidc.roles_claim,
-            oidc_required_roles=config.oidc.required_roles,
-            oidc_authorized_party=config.oidc.authorized_party,
-            oidc_scope=config.oidc.scope,
-            oidc_client_id=config.oidc.client_id or None,
-            oidc_client_secret=config.oidc.client_secret or None,
-            oidc_redirect_uri=config.oidc.redirect_uri or None,
+            oidc_algorithms=oidc_config.algorithms,
+            oidc_roles_claim=oidc_config.roles_claim,
+            oidc_required_roles=oidc_config.required_roles,
+            oidc_authorized_party=oidc_config.authorized_party,
+            oidc_scope=oidc_config.scope,
+            oidc_client_id=oidc_config.client_id or None,
+            oidc_client_secret=oidc_config.client_secret or None,
+            oidc_redirect_uri=oidc_config.redirect_uri or None,
             oidc_post_logout_redirect_uri=(
-                config.oidc.post_logout_redirect_uri or None
+                oidc_config.post_logout_redirect_uri or None
             ),
             oidc_token_endpoint_auth_method=(
-                config.oidc.token_endpoint_auth_method
+                oidc_config.token_endpoint_auth_method
             ),
             session_cookie_name=config.gateway.session.cookie_name,
             session_cookie_secure=config.gateway.session.cookie_secure,
@@ -729,25 +817,29 @@ class APISettings:
             ),
             gateway_url=(
                 node_auth.gateway_url
-                if role is APIRole.NODE and node_auth is not None
-                else config.gateway.url
+                if selected_role is APIRole.NODE and node_auth is not None
+                else gateway_url
             ),
-            gateway_enrollment_code=config.gateway.enrollment_code,
-            gateway_advertised_endpoint=config.gateway.advertised_endpoint,
-            gateway_status_poll_seconds=config.gateway.status_poll_seconds,
+            gateway_enrollment_code=enrollment_code,
+            gateway_advertised_endpoint=advertised_endpoint,
+            gateway_status_poll_seconds=(
+                gateway_config.status_poll_seconds
+            ),
             gateway_db=path_layout.gateway_db,
-            gateway_signing_key=config.gateway.signing_key or None,
-            gateway_allowed_node_hosts=config.gateway.allowed_node_hosts,
-            gateway_allowed_sources=config.gateway.allowed_gateway_sources,
-            gateway_allow_node_http=config.gateway.allow_node_http,
+            gateway_signing_key=gateway_config.signing_key or None,
+            gateway_allowed_node_hosts=(
+                gateway_config.allowed_node_hosts
+            ),
+            gateway_allowed_sources=allowed_sources,
+            gateway_allow_node_http=gateway_config.allow_node_http,
             node_id=(
                 node_auth.node_id
-                if role is APIRole.NODE and node_auth is not None
+                if selected_role is APIRole.NODE and node_auth is not None
                 else None
             ),
             node_signing_key=(
                 node_auth.signing_key
-                if role is APIRole.NODE and node_auth is not None
+                if selected_role is APIRole.NODE and node_auth is not None
                 else None
             ),
             signature_max_age=config.signature_max_age,

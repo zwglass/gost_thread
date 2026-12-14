@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
-
 import httpx
 
 from gost_thread.base_apis.baseapi_service_control import (
@@ -24,10 +23,15 @@ from gost_thread.base_apis.baseapi_service_control import (
     validate_service_name,
 )
 from gost_thread.base_utils.config_store import ConfigStore
+from gost_thread.base_utils.endpoint import (
+    normalize_http_url,
+    derive_advertised_endpoint,
+)
 from gost_thread.base_utils.paths import SYSTEM_SYSTEMD_DIR, PathLayout
 from gost_thread.config import AppConfig, node_auth_document
 
 GOST_API_SERVICE = "gost-thread-api.service"
+GATEWAY_API_SERVICE = "gost-thread-gateway-api.service"
 DEFAULT_SYSTEMD_DIR = SYSTEM_SYSTEMD_DIR
 DEFAULT_READY_ATTEMPTS = 20
 DEFAULT_READY_DELAY_SECONDS = 0.25
@@ -49,15 +53,10 @@ class NodeEnrollmentResult:
 
 
 def _normalize_url(value: str, label: str) -> str:
-    normalized = value.strip().rstrip("/")
-    parsed = urlsplit(normalized)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise NodeRuntimeError(f"{label} must be an HTTP or HTTPS URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise NodeRuntimeError(f"{label} must not contain credentials")
-    if parsed.query or parsed.fragment:
-        raise NodeRuntimeError(f"{label} must not contain a query or fragment")
-    return normalized
+    try:
+        return normalize_http_url(value, label)
+    except ValueError as exc:
+        raise NodeRuntimeError(str(exc)) from exc
 
 
 def ensure_node_enrollment(
@@ -84,7 +83,10 @@ def ensure_node_enrollment(
             config_file=node_auth_file,
             backup_dir=Path(backup_dir),
         ).read()
-    enrollment_code = config.api.gateway.enrollment_code.strip()
+    enrollment_code = (
+        config.api.enrollment.code.strip()
+        or config.api.gateway.enrollment_code.strip()
+    )
     if existing_document is not None and not enrollment_code:
         return NodeEnrollmentResult(
             node_id=str(existing_document["node_id"]),
@@ -94,13 +96,26 @@ def ensure_node_enrollment(
         )
 
     gateway_url = _normalize_url(
-        config.api.gateway.url,
-        "api.gateway.url",
+        config.api.node.gateway_url
+        or config.api.gateway.url,
+        "api.node.gateway_url",
     )
-    endpoint = _normalize_url(
-        config.api.gateway.advertised_endpoint,
-        "api.gateway.advertised_endpoint",
-    )
+    try:
+        endpoint = derive_advertised_endpoint(
+            listen_host=config.api.node.host,
+            port=config.api.node.port,
+            tls_enabled=bool(
+                config.api.node.ssl_certfile
+                and config.api.node.ssl_keyfile
+            ),
+            advertised_host=config.api.node.advertised_host,
+            advertised_endpoint=(
+                config.api.node.advertised_endpoint
+                or config.api.gateway.advertised_endpoint
+            ),
+        )
+    except ValueError as exc:
+        raise NodeRuntimeError(str(exc)) from exc
     if not enrollment_code:
         raise NodeRuntimeError(
             "api.gateway.enrollment_code is empty; obtain the shared "
@@ -108,6 +123,18 @@ def ensure_node_enrollment(
         )
 
     request_post = post or httpx.post
+    ca_bundle = config.api.node.gateway_ca_bundle.strip()
+    verify: bool | ssl.SSLContext = True
+    if ca_bundle:
+        ca_path = Path(ca_bundle).expanduser()
+        if not ca_path.is_absolute():
+            ca_path = selected_config_dir / ca_path
+        try:
+            verify = ssl.create_default_context(cafile=str(ca_path))
+        except OSError as exc:
+            raise NodeRuntimeError(
+                f"unable to load api.node.gateway_ca_bundle: {exc}"
+            ) from exc
     try:
         response = request_post(
             f"{gateway_url}/api/v1/gateway/enroll",
@@ -118,6 +145,7 @@ def ensure_node_enrollment(
             },
             timeout=30,
             follow_redirects=False,
+            verify=verify,
         )
         response.raise_for_status()
         payload = response.json()
@@ -213,6 +241,7 @@ class BaseApiNodeRuntime:
         self,
         *,
         config_dir: str | Path | None = None,
+        config_file: str | Path | None = None,
         project_dir: str | Path | None = None,
         api_host: str,
         api_port: int,
@@ -228,6 +257,10 @@ class BaseApiNodeRuntime:
         health_probe: HealthProbe | None = None,
         sleep: SleepFunction = time.sleep,
         python_executable: str | Path | None = None,
+        service_name: str = GOST_API_SERVICE,
+        service_template: str = GOST_API_SERVICE,
+        health_scheme: str = "http",
+        refresh_service: bool = False,
         layout: PathLayout | None = None,
     ) -> None:
         if ready_attempts < 1:
@@ -237,6 +270,10 @@ class BaseApiNodeRuntime:
         self.layout = layout or PathLayout.current()
         self.config_dir = Path(
             config_dir or self.layout.config_dir
+        ).resolve(strict=False)
+        self.config_file = Path(
+            config_file
+            or self.config_dir / "config.toml"
         ).resolve(strict=False)
         self.project_dir = Path(
             project_dir or self.layout.project_dir
@@ -259,7 +296,12 @@ class BaseApiNodeRuntime:
         self.python_executable = Path(
             python_executable or sys.executable
         ).resolve(strict=False)
-        self.service_name = validate_service_name(GOST_API_SERVICE)
+        self.service_name = validate_service_name(service_name)
+        self.service_template = validate_service_name(service_template)
+        if health_scheme not in {"http", "https"}:
+            raise ValueError("health_scheme must be http or https")
+        self.health_scheme = health_scheme
+        self.refresh_service = refresh_service
         self.enabled = False
 
     @property
@@ -269,7 +311,7 @@ class BaseApiNodeRuntime:
             host = "127.0.0.1"
         elif ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self.api_port}/health"
+        return f"{self.health_scheme}://{host}:{self.api_port}/health"
 
     def _systemctl(self, *arguments: str) -> CommandResult:
         prefix = ("sudo",) if self.use_sudo else ()
@@ -295,7 +337,7 @@ class BaseApiNodeRuntime:
 
     def install_service(self) -> Path:
         template = (
-            self.layout.systemd_template_dir / "gost-thread-api.service"
+            self.layout.systemd_template_dir / self.service_template
         )
         try:
             content = template.read_text(encoding="utf-8")
@@ -303,7 +345,10 @@ class BaseApiNodeRuntime:
             raise NodeRuntimeError(
                 f"unable to read API service template {template}: {exc}"
             ) from exc
-        rendered = content.replace("@PYTHON@", str(self.python_executable))
+        rendered = (
+            content.replace("@PYTHON@", str(self.python_executable))
+            .replace("@CONFIG_FILE@", str(self.config_file))
+        )
         destination = self.systemd_dir / self.service_name
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
@@ -331,7 +376,10 @@ class BaseApiNodeRuntime:
     def start_api(self) -> str | None:
         """Ensure, enable, start, and health-check the node API service."""
 
-        if not (self.systemd_dir / self.service_name).is_file():
+        if (
+            self.refresh_service
+            or not (self.systemd_dir / self.service_name).is_file()
+        ):
             self.install_service()
             reloaded = self._systemctl("daemon-reload")
             if not reloaded.succeeded:
@@ -361,6 +409,14 @@ class BaseApiNodeRuntime:
             f"{self.service_name} did not become healthy at "
             f"{self.health_url} after {self.ready_attempts} attempts"
         )
+
+    def stop_api(self) -> str | None:
+        """Stop the selected API service without disabling it."""
+
+        stopped = self._systemctl("stop", self.service_name)
+        if stopped.succeeded:
+            return None
+        return self._error(f"stop {self.service_name}", stopped)
 
     @staticmethod
     def _error(action: str, result: CommandResult) -> str:

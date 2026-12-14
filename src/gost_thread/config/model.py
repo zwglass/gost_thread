@@ -14,11 +14,13 @@ from gost_thread.base_utils.client_endpoints import (
     parse_server_address,
 )
 
-APP_CONFIG_SCHEMA_VERSION: Final = 1
+APP_CONFIG_SCHEMA_VERSION: Final = 2
+AUX_CONFIG_SCHEMA_VERSION: Final = 1
 
 _SECRET_KEYS: Final = {
     "api_token",
     "client_secret",
+    "code",
     "encryption_key",
     "enrollment_code",
     "password",
@@ -91,6 +93,12 @@ class APIGatewaySessionConfig:
 
 @dataclass(frozen=True, slots=True)
 class APIGatewayConfig:
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 8766
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
+    public_url: str = ""
     url: str = ""
     enrollment_code: str = ""
     advertised_endpoint: str = ""
@@ -99,9 +107,29 @@ class APIGatewayConfig:
     allowed_node_hosts: tuple[str, ...] = ()
     allowed_gateway_sources: tuple[str, ...] = ()
     allow_node_http: bool = False
+    oidc: APIOIDCConfig = field(default_factory=APIOIDCConfig)
     session: APIGatewaySessionConfig = field(
         default_factory=APIGatewaySessionConfig
     )
+
+
+@dataclass(frozen=True, slots=True)
+class APIEnrollmentConfig:
+    code: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class APINodeConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8765
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
+    gateway_url: str = ""
+    gateway_ca_bundle: str = ""
+    advertised_host: str = ""
+    advertised_endpoint: str = ""
+    allowed_gateway_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +150,10 @@ class APIConfig:
     api_token: str = ""
     oidc: APIOIDCConfig = field(default_factory=APIOIDCConfig)
     gateway: APIGatewayConfig = field(default_factory=APIGatewayConfig)
+    node: APINodeConfig = field(default_factory=APINodeConfig)
+    enrollment: APIEnrollmentConfig = field(
+        default_factory=APIEnrollmentConfig
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,7 +336,7 @@ def parse_app_config(
             f"profile {default_pool!r}"
         )
     result = AppConfig(
-        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        schema_version=int(document["schema_version"]),
         default_pool=default_pool,
         worker_name=_required_str(
             defaults.get("worker_name"),
@@ -378,22 +410,33 @@ def _parse_api_config(
     )
     oidc = _table(api, "oidc", prefix, required=False)
     gateway = _table(api, "gateway", prefix, required=False)
+    gateway_oidc = _table(
+        gateway,
+        "oidc",
+        f"{prefix}.gateway",
+        required=False,
+    )
+    node = _table(api, "node", prefix, required=False)
+    enrollment = _table(api, "enrollment", prefix, required=False)
+    forbidden_node_credentials = {
+        key
+        for key in ("id", "node_id", "signing_key")
+        if key in node
+    }
+    if forbidden_node_credentials:
+        raise ConfigValidationError(
+            f"{prefix}.node must not contain node credentials "
+            f"({', '.join(sorted(forbidden_node_credentials))}); "
+            "use node-auth.toml"
+        )
     session = _table(gateway, "session", f"{prefix}.gateway", required=False)
     _reject_keys(
         gateway,
         {"db", "database", "file", "gateway_db", "path", "sqlite"},
         f"{prefix}.gateway",
     )
-    if "node" in api:
-        raise ConfigValidationError(
-            f"{prefix}.node is not supported; move node credentials to "
-            "node-auth.toml"
-        )
-
-    role = (
-        _optional_str(api.get("role"), f"{prefix}.role").strip()
-        or "standalone"
-    )
+    legacy_role = _optional_str(api.get("role"), f"{prefix}.role").strip()
+    role = legacy_role or "standalone"
     if role not in {"standalone", "gateway", "node"}:
         raise ConfigValidationError(
             f"{prefix}.role must be standalone, gateway, or node"
@@ -437,6 +480,151 @@ def _parse_api_config(
             f"{prefix}.cors_origins",
             allow_empty=True,
         )
+    )
+    node_host = (
+        _optional_str(
+            node.get("host"),
+            f"{prefix}.node.host",
+        ).strip()
+        or (
+            _optional_str(
+                api.get("host"),
+                f"{prefix}.host",
+            ).strip()
+            if role == "node"
+            else ""
+        )
+        or "127.0.0.1"
+    )
+    node_port = _optional_port(
+        node.get("port"),
+        f"{prefix}.node.port",
+    )
+    if node_port is None:
+        node_port = (
+            port if role == "node" and port is not None else 8765
+        )
+    node_ssl_certfile = _optional_str(
+        node.get("ssl_certfile"),
+        f"{prefix}.node.ssl_certfile",
+    ).strip()
+    node_ssl_keyfile = _optional_str(
+        node.get("ssl_keyfile"),
+        f"{prefix}.node.ssl_keyfile",
+    ).strip()
+    if not node_ssl_certfile and role == "node":
+        node_ssl_certfile = ssl_certfile
+        node_ssl_keyfile = ssl_keyfile
+    if bool(node_ssl_certfile) != bool(node_ssl_keyfile):
+        raise ConfigValidationError(
+            f"{prefix}.node.ssl_certfile and "
+            f"{prefix}.node.ssl_keyfile must be configured together"
+        )
+    node_enabled = bool(
+        _optional_bool(
+            node.get("enabled"),
+            f"{prefix}.node.enabled",
+            default=("node" in api and role == "node"),
+        )
+    )
+    gateway_enabled = bool(
+        _optional_bool(
+            gateway.get("enabled"),
+            f"{prefix}.gateway.enabled",
+            default=("gateway" in api and role == "gateway"),
+        )
+    )
+    if role == "node":
+        node_enabled = True
+    elif role == "gateway":
+        gateway_enabled = True
+
+    gateway_host = (
+        _optional_str(
+            gateway.get("host"),
+            f"{prefix}.gateway.host",
+        ).strip()
+        or (
+            _optional_str(
+                api.get("host"),
+                f"{prefix}.host",
+            ).strip()
+            if role == "gateway"
+            else ""
+        )
+        or "0.0.0.0"
+    )
+    gateway_port = _optional_port(
+        gateway.get("port"),
+        f"{prefix}.gateway.port",
+    )
+    if gateway_port is None:
+        gateway_port = (
+            port if role == "gateway" and port is not None else 8766
+        )
+    gateway_ssl_certfile = _optional_str(
+        gateway.get("ssl_certfile"),
+        f"{prefix}.gateway.ssl_certfile",
+    ).strip()
+    gateway_ssl_keyfile = _optional_str(
+        gateway.get("ssl_keyfile"),
+        f"{prefix}.gateway.ssl_keyfile",
+    ).strip()
+    if not gateway_ssl_certfile and role == "gateway":
+        gateway_ssl_certfile = ssl_certfile
+        gateway_ssl_keyfile = ssl_keyfile
+    if bool(gateway_ssl_certfile) != bool(gateway_ssl_keyfile):
+        raise ConfigValidationError(
+            f"{prefix}.gateway.ssl_certfile and "
+            f"{prefix}.gateway.ssl_keyfile must be configured together"
+        )
+
+    node_gateway_url = _optional_str(
+        node.get("gateway_url"),
+        f"{prefix}.node.gateway_url",
+    )
+    if not node_gateway_url:
+        node_gateway_url = _optional_str(
+            gateway.get("url"),
+            f"{prefix}.gateway.url",
+        )
+    node_advertised_endpoint = _optional_str(
+        node.get("advertised_endpoint"),
+        f"{prefix}.node.advertised_endpoint",
+    )
+    if not node_advertised_endpoint:
+        node_advertised_endpoint = _optional_str(
+            gateway.get("advertised_endpoint"),
+            f"{prefix}.gateway.advertised_endpoint",
+        )
+    node_allowed_sources = _string_list(
+        node.get("allowed_gateway_sources"),
+        f"{prefix}.node.allowed_gateway_sources",
+        allow_empty=True,
+    ) if "allowed_gateway_sources" in node else _string_list(
+        gateway.get("allowed_gateway_sources"),
+        f"{prefix}.gateway.allowed_gateway_sources",
+        allow_empty=True,
+    ) if "allowed_gateway_sources" in gateway else ()
+    enrollment_code = (
+        _optional_str(
+            enrollment.get("code"),
+            f"{prefix}.enrollment.code",
+        ).strip()
+        or _optional_str(
+            gateway.get("enrollment_code"),
+            f"{prefix}.gateway.enrollment_code",
+        ).strip()
+    )
+    public_url = (
+        _optional_str(
+            gateway.get("public_url"),
+            f"{prefix}.gateway.public_url",
+        ).strip()
+        or _optional_str(
+            gateway.get("url"),
+            f"{prefix}.gateway.url",
+        ).strip()
     )
 
     return APIConfig(
@@ -485,95 +673,20 @@ def _parse_api_config(
             api.get("api_token"),
             f"{prefix}.api_token",
         ),
-        oidc=APIOIDCConfig(
-            issuer=_optional_str(
-                oidc.get("issuer"),
-                f"{prefix}.oidc.issuer",
-            ),
-            audience=_optional_str(
-                oidc.get("audience"),
-                f"{prefix}.oidc.audience",
-            ),
-            jwks_url=_optional_str(
-                oidc.get("jwks_url"),
-                f"{prefix}.oidc.jwks_url",
-            ),
-            ca_bundle=_optional_str(
-                oidc.get("ca_bundle"),
-                f"{prefix}.oidc.ca_bundle",
-            ),
-            algorithms=(
-                _string_list(
-                    oidc.get("algorithms"),
-                    f"{prefix}.oidc.algorithms",
-                )
-                if "algorithms" in oidc
-                else ("RS256",)
-            ),
-            roles_claim=(
-                _optional_str(
-                    oidc.get("roles_claim"),
-                    f"{prefix}.oidc.roles_claim",
-                ).strip()
-                or "groups"
-            ),
-            required_roles=(
-                _string_list(
-                    oidc.get("required_roles"),
-                    f"{prefix}.oidc.required_roles",
-                    allow_empty=True,
-                )
-                if "required_roles" in oidc
-                else ()
-            ),
-            authorized_party=_optional_str(
-                oidc.get("authorized_party"),
-                f"{prefix}.oidc.authorized_party",
-            ),
-            scope=(
-                _optional_str(
-                    oidc.get("scope"),
-                    f"{prefix}.oidc.scope",
-                ).strip()
-                or "openid profile email"
-            ),
-            client_id=_optional_str(
-                oidc.get("client_id"),
-                f"{prefix}.oidc.client_id",
-            ),
-            client_secret=_optional_str(
-                oidc.get("client_secret"),
-                f"{prefix}.oidc.client_secret",
-            ),
-            redirect_uri=_optional_str(
-                oidc.get("redirect_uri"),
-                f"{prefix}.oidc.redirect_uri",
-            ),
-            post_logout_redirect_uri=_optional_str(
-                oidc.get("post_logout_redirect_uri"),
-                f"{prefix}.oidc.post_logout_redirect_uri",
-            ),
-            token_endpoint_auth_method=(
-                _optional_str(
-                    oidc.get("token_endpoint_auth_method"),
-                    f"{prefix}.oidc.token_endpoint_auth_method",
-                ).strip()
-                or "none"
-            ),
+        oidc=_parse_oidc_config(
+            gateway_oidc or oidc,
+            f"{prefix}.gateway.oidc" if gateway_oidc else f"{prefix}.oidc",
         ),
         gateway=APIGatewayConfig(
-            url=_optional_str(
-                gateway.get("url"),
-                f"{prefix}.gateway.url",
-            ),
-            enrollment_code=_optional_str(
-                gateway.get("enrollment_code"),
-                f"{prefix}.gateway.enrollment_code",
-            ),
-            advertised_endpoint=_optional_str(
-                gateway.get("advertised_endpoint"),
-                f"{prefix}.gateway.advertised_endpoint",
-            ),
+            enabled=gateway_enabled,
+            host=gateway_host,
+            port=gateway_port,
+            ssl_certfile=gateway_ssl_certfile,
+            ssl_keyfile=gateway_ssl_keyfile,
+            public_url=public_url,
+            url=public_url,
+            enrollment_code=enrollment_code,
+            advertised_endpoint=node_advertised_endpoint,
             status_poll_seconds=_positive_float(
                 gateway.get("status_poll_seconds"),
                 f"{prefix}.gateway.status_poll_seconds",
@@ -592,21 +705,21 @@ def _parse_api_config(
                 if "allowed_node_hosts" in gateway
                 else ()
             ),
-            allowed_gateway_sources=(
-                _string_list(
-                    gateway.get("allowed_gateway_sources"),
-                    f"{prefix}.gateway.allowed_gateway_sources",
-                    allow_empty=True,
-                )
-                if "allowed_gateway_sources" in gateway
-                else ()
-            ),
+            allowed_gateway_sources=node_allowed_sources,
             allow_node_http=bool(
                 _optional_bool(
                     gateway.get("allow_node_http"),
                     f"{prefix}.gateway.allow_node_http",
                     default=False,
                 )
+            ),
+            oidc=_parse_oidc_config(
+                gateway_oidc or oidc,
+                (
+                    f"{prefix}.gateway.oidc"
+                    if gateway_oidc
+                    else f"{prefix}.oidc"
+                ),
             ),
             session=APIGatewaySessionConfig(
                 cookie_name=(
@@ -662,7 +775,184 @@ def _parse_api_config(
                 ),
             ),
         ),
+        node=APINodeConfig(
+            enabled=node_enabled,
+            host=node_host,
+            port=node_port,
+            ssl_certfile=node_ssl_certfile,
+            ssl_keyfile=node_ssl_keyfile,
+            gateway_url=node_gateway_url,
+            gateway_ca_bundle=_optional_str(
+                node.get("gateway_ca_bundle"),
+                f"{prefix}.node.gateway_ca_bundle",
+            ),
+            advertised_host=_optional_str(
+                node.get("advertised_host"),
+                f"{prefix}.node.advertised_host",
+            ),
+            advertised_endpoint=node_advertised_endpoint,
+            allowed_gateway_sources=node_allowed_sources,
+        ),
+        enrollment=APIEnrollmentConfig(code=enrollment_code),
     )
+
+
+def _parse_oidc_config(
+    oidc: Mapping[str, Any],
+    prefix: str,
+) -> APIOIDCConfig:
+    return APIOIDCConfig(
+        issuer=_optional_str(oidc.get("issuer"), f"{prefix}.issuer"),
+        audience=_optional_str(oidc.get("audience"), f"{prefix}.audience"),
+        jwks_url=_optional_str(oidc.get("jwks_url"), f"{prefix}.jwks_url"),
+        ca_bundle=_optional_str(
+            oidc.get("ca_bundle"),
+            f"{prefix}.ca_bundle",
+        ),
+        algorithms=(
+            _string_list(
+                oidc.get("algorithms"),
+                f"{prefix}.algorithms",
+            )
+            if "algorithms" in oidc
+            else ("RS256",)
+        ),
+        roles_claim=(
+            _optional_str(
+                oidc.get("roles_claim"),
+                f"{prefix}.roles_claim",
+            ).strip()
+            or "groups"
+        ),
+        required_roles=(
+            _string_list(
+                oidc.get("required_roles"),
+                f"{prefix}.required_roles",
+                allow_empty=True,
+            )
+            if "required_roles" in oidc
+            else ()
+        ),
+        authorized_party=_optional_str(
+            oidc.get("authorized_party"),
+            f"{prefix}.authorized_party",
+        ),
+        scope=(
+            _optional_str(
+                oidc.get("scope"),
+                f"{prefix}.scope",
+            ).strip()
+            or "openid profile email"
+        ),
+        client_id=_optional_str(
+            oidc.get("client_id"),
+            f"{prefix}.client_id",
+        ),
+        client_secret=_optional_str(
+            oidc.get("client_secret"),
+            f"{prefix}.client_secret",
+        ),
+        redirect_uri=_optional_str(
+            oidc.get("redirect_uri"),
+            f"{prefix}.redirect_uri",
+        ),
+        post_logout_redirect_uri=_optional_str(
+            oidc.get("post_logout_redirect_uri"),
+            f"{prefix}.post_logout_redirect_uri",
+        ),
+        token_endpoint_auth_method=(
+            _optional_str(
+                oidc.get("token_endpoint_auth_method"),
+                f"{prefix}.token_endpoint_auth_method",
+            ).strip()
+            or "none"
+        ),
+    )
+
+
+def migrate_app_document_v1_to_v2(
+    document: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Move overloaded v1 API fields into v2 role-specific sections."""
+
+    migrated = copy.deepcopy(dict(document))
+    api_value = migrated.get("api")
+    api: dict[str, Any] = (
+        copy.deepcopy(api_value)
+        if isinstance(api_value, Mapping)
+        else {}
+    )
+    legacy_gateway_value = api.get("gateway")
+    legacy_gateway: dict[str, Any] = (
+        copy.deepcopy(legacy_gateway_value)
+        if isinstance(legacy_gateway_value, Mapping)
+        else {}
+    )
+    legacy_oidc_value = api.get("oidc")
+    legacy_oidc: dict[str, Any] = (
+        copy.deepcopy(legacy_oidc_value)
+        if isinstance(legacy_oidc_value, Mapping)
+        else {}
+    )
+    role = str(api.get("role", "standalone")).strip().lower()
+    enrollment_code = str(legacy_gateway.get("enrollment_code", "")).strip()
+
+    node = {
+        "enabled": role == "node",
+        "host": str(api.get("host", "127.0.0.1")),
+        "port": api.get("port", 8765),
+        "ssl_certfile": str(api.get("ssl_certfile", "")),
+        "ssl_keyfile": str(api.get("ssl_keyfile", "")),
+        "gateway_url": str(legacy_gateway.get("url", "")),
+        "gateway_ca_bundle": "",
+        "advertised_host": "",
+        "advertised_endpoint": str(
+            legacy_gateway.get("advertised_endpoint", "")
+        ),
+        "allowed_gateway_sources": list(
+            legacy_gateway.get("allowed_gateway_sources", [])
+        ),
+    }
+
+    gateway = {
+        key: copy.deepcopy(value)
+        for key, value in legacy_gateway.items()
+        if key
+        not in {
+            "advertised_endpoint",
+            "allowed_gateway_sources",
+            "enrollment_code",
+            "url",
+        }
+    }
+    gateway.update(
+        {
+            "enabled": role == "gateway",
+            "host": str(api.get("host", "0.0.0.0")),
+            "port": api.get("port", 8766),
+            "ssl_certfile": str(api.get("ssl_certfile", "")),
+            "ssl_keyfile": str(api.get("ssl_keyfile", "")),
+            "public_url": str(legacy_gateway.get("url", "")),
+        }
+    )
+    if role == "gateway" and legacy_oidc:
+        gateway["oidc"] = legacy_oidc
+
+    api.pop("role", None)
+    if role != "standalone":
+        for key in (
+            "host",
+            "port",
+            "ssl_certfile",
+            "ssl_keyfile",
+            "oidc",
+        ):
+            api.pop(key, None)
+    api["gateway"] = gateway
+    api["node"] = node
+    api["enrollment"] = {"code": enrollment_code}
+    migrated["api"] = api
+    return migrated
 
 
 def load_miner_catalog(path: Path) -> MinerCatalog:
@@ -727,7 +1017,7 @@ def load_miner_catalog(path: Path) -> MinerCatalog:
             )
         )
     return MinerCatalog(
-        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        schema_version=int(document["schema_version"]),
         miners=tuple(entries),
         document=copy.deepcopy(document),
     )
@@ -739,7 +1029,7 @@ def load_node_auth(path: Path) -> NodeAuthConfig:
     _validate_version(document, label)
     _reject_path_keys(document, label)
     return NodeAuthConfig(
-        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        schema_version=int(document["schema_version"]),
         gateway_url=_required_str(
             document.get("gateway_url"),
             f"{label}:gateway_url",
@@ -763,7 +1053,7 @@ def node_auth_document(
     signing_key: str,
 ) -> dict[str, Any]:
     return {
-        "schema_version": APP_CONFIG_SCHEMA_VERSION,
+        "schema_version": AUX_CONFIG_SCHEMA_VERSION,
         "gateway_url": gateway_url,
         "node_id": node_id,
         "signing_key": signing_key,
@@ -779,7 +1069,7 @@ def load_runtime_state(path: Path) -> RuntimeState:
     _reject_path_keys(client, f"{label}:client")
     _reject_path_keys(miner, f"{label}:miner")
     return RuntimeState(
-        schema_version=APP_CONFIG_SCHEMA_VERSION,
+        schema_version=int(document["schema_version"]),
         active_pool=_required_str(
             document.get("active_pool"),
             f"{label}:active_pool",
@@ -829,7 +1119,7 @@ def runtime_document(
     client_remote_relay: str,
 ) -> dict[str, Any]:
     return {
-        "schema_version": APP_CONFIG_SCHEMA_VERSION,
+        "schema_version": AUX_CONFIG_SCHEMA_VERSION,
         "active_pool": active_pool,
         "active_miner": active_miner,
         "client": {
@@ -904,9 +1194,9 @@ def _validate_version(document: Mapping[str, Any], label: str) -> None:
         raise ConfigValidationError(
             f"{label}:schema_version must be a positive integer"
         )
-    if value != APP_CONFIG_SCHEMA_VERSION:
+    if value not in {1, APP_CONFIG_SCHEMA_VERSION}:
         raise ConfigValidationError(
-            f"{label}:schema_version is {value}, expected "
+            f"{label}:schema_version is {value}, expected 1 or "
             f"{APP_CONFIG_SCHEMA_VERSION}"
         )
 

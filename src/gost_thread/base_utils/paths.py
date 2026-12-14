@@ -471,6 +471,38 @@ class PathLayout:
         )
         return result
 
+    def with_config_file(self, config_file: str | os.PathLike[str]) -> PathLayout:
+        """Return this layout with one explicitly selected config file."""
+
+        selected = Path(config_file).expanduser()
+        if not selected.is_absolute():
+            selected = Path.cwd() / selected
+        selected = selected.resolve(strict=False)
+        selected_config_dir = selected.parent
+        return PathLayout(
+            scope=self.scope,
+            config_dir=selected_config_dir,
+            data_dir=self.data_dir,
+            cache_dir=self.cache_dir,
+            state_dir=self.state_dir,
+            log_dir=self.log_dir,
+            runtime_dir=self.runtime_dir,
+            miners_dir=self.miners_dir,
+            config_file=selected,
+            miners_catalog_file=(
+                selected_config_dir / self.miners_catalog_file.name
+            ),
+            gateway_db=self.gateway_db,
+            node_auth_file=(
+                selected_config_dir / self.node_auth_file.name
+            ),
+            runtime_state_file=(
+                selected_config_dir / self.runtime_state_file.name
+            ),
+            project_dir=self.project_dir,
+            systemd_dir=self.systemd_dir,
+        )
+
 
 def deployment_config_dir(
     config_dir: str | os.PathLike[str] | None = None,

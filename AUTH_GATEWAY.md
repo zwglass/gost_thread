@@ -38,18 +38,30 @@ Cookie，不接触 Access Token、Refresh Token 或 ID Token。
 
 ```toml
 [api]
-host = "0.0.0.0"
-port = 8766
 log_level = "info"
 access_log = true
-role = "gateway"
 use_sudo = false
 timeout = 60
 signature_max_age = 60
 cors_origins = ["https://app.example.com"]
 cors_allow_credentials = true
 
-[api.oidc]
+[api.enrollment]
+code = ""
+
+[api.gateway]
+enabled = true
+host = "0.0.0.0"
+port = 8766
+ssl_certfile = "/etc/gost-thread/tls/fullchain.pem"
+ssl_keyfile = "/etc/gost-thread/tls/privkey.pem"
+public_url = "https://10.0.0.20:8766"
+status_poll_seconds = 10
+signing_key = "<至少 32 字节随机主密钥>"
+allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
+allow_node_http = false
+
+[api.gateway.oidc]
 issuer = "https://id.example.com/realms/main"
 audience = "gost-thread-gateway"
 jwks_url = "https://id.example.com/jwks"
@@ -65,16 +77,6 @@ redirect_uri = "https://10.0.0.20:8766/api/v1/gateway/callback"
 post_logout_redirect_uri = "https://app.example.com/"
 token_endpoint_auth_method = "none"
 
-[api.gateway]
-url = "https://10.0.0.20:8766"
-enrollment_code = ""
-advertised_endpoint = ""
-status_poll_seconds = 10
-signing_key = "<至少 32 字节随机主密钥>"
-allowed_node_hosts = ["10.0.0.21", "10.0.0.22", "node3.example.com"]
-allowed_gateway_sources = []
-allow_node_http = false
-
 [api.gateway.session]
 cookie_name = "__Host-gost_session"
 cookie_secure = true
@@ -89,30 +91,31 @@ encryption_key = "<独立且至少 32 字节的随机密钥>"
 
 ### 2.1 Gateway HTTPS 与公开地址
 
-如果 Uvicorn 直接终止 TLS，在 `[api]` 中同时配置证书和私钥：
+如果 Uvicorn 直接终止 TLS，在 `[api.gateway]` 中同时配置证书和私钥：
 
 ```toml
-[api]
+[api.gateway]
 host = "0.0.0.0"
 port = 8766
 ssl_certfile = "/etc/gost-thread/tls/fullchain.pem"
 ssl_keyfile = "/etc/gost-thread/tls/privkey.pem"
 ```
 
-相对路径以当前 scope 的配置目录为基准。配置后 `api serve` 会直接监听 HTTPS；
+相对路径以当前 scope 的配置目录为基准。配置后
+`api serve --gateway` 会直接监听 HTTPS；
 证书必须包含浏览器实际访问地址的 SAN，例如 `192.168.3.224`。
 
 也可以让 Nginx/Caddy 等反向代理终止 TLS，再将 HTTP 转发到 Gateway。此时不要
 配置 `ssl_certfile`/`ssl_keyfile`，并应优先让 Uvicorn 只监听 loopback 地址。
 代理必须保留正确的 `Host` 和 `X-Forwarded-Proto` 请求头。
 
-对 `gateway` 角色，`[api.gateway].url` 可以留空。`auth-config` 和节点注册响应会
+`api.gateway.public_url` 可以留空。`auth-config` 和节点注册响应会
 从当前请求的协议和 Host 自动生成公开地址，因此直接 HTTPS 时返回
 `https://192.168.3.224:8766`，经反向代理时返回代理对外的 HTTPS 地址。存在多个
 外部域名、NAT 端口映射或代理请求头不可信时，仍应显式填写该值。
 
-`node` 角色不能用这种方式推导 Gateway 地址，因为节点无法从自己的监听地址得知
-远端 Gateway；节点配置中的 `[api.gateway].url` 仍为必填。
+节点不能用这种方式推导 Gateway 地址，因为节点无法从自己的监听地址得知
+远端 Gateway；节点配置中的 `[api.node].gateway_url` 仍为必填。
 
 OIDC 的 `redirect_uri` 仍应显式配置，并且必须与 IdP Client 中登记的值完全一致：
 
@@ -127,11 +130,12 @@ Client；`authorized_party` 是 Access Token 允许的 `azp`。两者应保持�
 明确配置为同一套 Gateway 客户端。`scope` 必须包含 `openid`；需要长期刷新时，
 根据 IdP 策略加入 `offline_access` 或确保 IdP 为 Code Flow 签发 Refresh Token。
 
-如果 Keycloak 使用私有 CA 或自签名 CA 签发证书，可在 `[api.oidc]` 中指定该 CA
+如果 Keycloak 使用私有 CA 或自签名 CA 签发证书，可在
+`[api.gateway.oidc]` 中指定该 CA
 证书链，而不是关闭 TLS 校验：
 
 ```toml
-[api.oidc]
+[api.gateway.oidc]
 ca_bundle = "/etc/gost-thread/tls/keycloak-ca.pem"
 ```
 
@@ -185,7 +189,8 @@ openssl rand -hex 32
 `api.gateway.signing_key` 用于派生每个节点的独立密钥，必须稳定保存。更换后，
 所有已配对节点都需要重新注册。`config.toml` 包含密钥，权限应保持 `0600`。
 
-`api.gateway.enrollment_code` 是共享引导密钥。网关启动时如果该值为空，会生成
+`api.enrollment.code` 是网关和节点共享的引导密钥，只保存一份。网关启动时
+如果该值为空，会生成
 至少 32 字节的随机密钥，并通过 `baseapi_config_update.update_config` 调用
 `config_update.update`，先备份、原子写回项目 `configs/config.toml`，再复制到
 当前 root 或用户配置目录；如果已有非空值，网关不会修改它。源文件的权限和
@@ -198,14 +203,17 @@ openssl rand -hex 32
 `api.gateway.allowed_node_hosts` 是必填的 SSRF 防护配置。支持主机名，
 可以使用 `host` 或 `host:port`；未列入的节点地址无法注册。
 
-`api.gateway.allowed_gateway_sources` 是节点端的网络层来源白名单，支持精确
+`api.node.allowed_gateway_sources` 是节点端的网络层来源白名单，支持精确
 IP 和 CIDR。配置后，节点只接受本机 loopback 或列表内的直连来源地址，并且
 仍会继续验证网关 HMAC 签名。空数组表示不启用来源 IP 限制。
 
 启动：
 
 ```bash
-sudo .venv/bin/gost-thread api serve
+sudo .venv/bin/gost-thread api serve --gateway
+
+# 或安装并独立启动 systemd 服务
+sudo .venv/bin/gost-thread api start gateway
 ```
 
 网关配置了 OIDC 后，绑定非 loopback 地址不要求
@@ -277,19 +285,20 @@ RP-Initiated Logout。`logout_url` 不为空时，前端可跳转到该地址完
 
 ```
 # Caddy 根证书需要从 Caddy 数据卷导出：
-
 cd /programs/local_keycloak
+./scripts/export-caddy-ca.sh
+# 或使用下面复制
 docker compose cp \
   caddy:/data/caddy/pki/authorities/local/root.crt \
   /tmp/caddy-root.crt
 
 # 然后复制到 Gateway：
-sudo cp /tmp/caddy-root.crt /etc/gost-thread/tls/caddy-root.crt
+sudo cp /home/zw/programs/local_keycloak/caddy-local-ca.crt /etc/gost-thread/tls/caddy-local-ca.crt
 
 # 设置证书文件正确权限
 sudo chmod 0711 /etc/gost-thread
 sudo chmod 0711 /etc/gost-thread/tls
-sudo chmod 0644 /etc/gost-thread/tls/caddy-root.crt
+sudo chmod 0644 /etc/gost-thread/tls/caddy-local-ca.crt
 
 # 给局域网 IP 生成服务器证书：
 sudo openssl req -x509 -nodes -newkey rsa:2048 -sha256 -days 365 \
@@ -310,11 +319,14 @@ curl \
 
 ```toml
 [api]
-role = "gateway"
 cors_origins = ["https://192.168.3.224:5173"]
 cors_allow_credentials = true
 
-[api.oidc]
+[api.gateway]
+enabled = true
+allowed_node_hosts = ["127.0.0.1"]
+
+[api.gateway.oidc]
 ca_bundle = "/etc/gost-thread/tls/caddy-root.crt"
 issuer = "https://192.168.3.224:8080/realms/ai-platform"
 audience = "ai-platform-api"
@@ -367,25 +379,49 @@ Content-Type: application/json
 
 ## 5. 节点注册
 
-在目标电脑的 `config.toml` 中设置 node 角色、网关地址、共享引导密钥和节点
-对外地址：
+在目标电脑的 `config.toml` 中启用 `api.node`。`api.enrollment` 中的共享密钥
+与网关保持一致：
 
 ```toml
 [api]
-host = "0.0.0.0"
-port = 8765
-role = "node"
 use_sudo = false
 
-[api.gateway]
-url = "https://10.0.0.20:8766"
-enrollment_code = "<与网关一致的共享引导密钥>"
-advertised_endpoint = "https://10.0.0.21:8765"
+[api.enrollment]
+code = "<与网关一致的共享引导密钥>"
+
+[api.node]
+enabled = true
+host = "0.0.0.0"
+port = 8765
+ssl_certfile = "/etc/gost-thread/tls/node.crt"
+ssl_keyfile = "/etc/gost-thread/tls/node.key"
+gateway_url = "https://10.0.0.20:8766"
+gateway_ca_bundle = "/etc/gost-thread/tls/gateway.crt"
+advertised_host = "10.0.0.21"
+advertised_endpoint = ""
 allowed_gateway_sources = ["10.0.0.20", "10.1.0.0/24"]
-allow_node_http = false
 ```
 
-启动矿工即可完成首次注册、启动节点 FastAPI 和启动矿工：
+`advertised_endpoint` 可以留空。程序会按以下顺序推导：
+
+1. 显式 `advertised_endpoint`；
+2. `advertised_host + port + scheme`；
+3. 具体监听 `host + port + scheme`。
+
+监听 `0.0.0.0` 或 `::` 时必须提供 `advertised_host` 或完整 endpoint。配置 TLS
+证书时 scheme 为 HTTPS，否则为 HTTP。
+
+远端节点默认应使用 HTTPS。Node 证书必须被 Gateway 信任。仅在受控局域网内
+测试 HTTP 时，可在 Gateway 配置中设置 `allow_node_http = true`；同机回环部署
+也应使用这一设置或为 Node API 配置 HTTPS。
+
+首次部署先注册节点并启动 Node API：
+
+```bash
+sudo .venv/bin/gost-thread node up
+```
+
+矿工和 GOST 独立启动：
 
 ```bash
 sudo .venv/bin/gost-thread start \
@@ -393,16 +429,25 @@ sudo .venv/bin/gost-thread start \
   --miner onezerominer
 ```
 
-`miners start` 会依次：
+也可以让 `node up` 同时完成注册、启动 Node API 和启动矿工：
 
-1. 读取 `[api.gateway]` 中的配置；
+```bash
+sudo .venv/bin/gost-thread node up \
+  --pool peryn \
+  --miner onezerominer
+```
+
+`node up` 会依次：
+
+1. 读取 `[api.node]`、`[api.enrollment]` 和 `node-auth.toml`；
 2. 调用 `POST /api/v1/gateway/enroll` 注册或刷新本机 endpoint；
 3. 原子写入 `node-auth.toml`；
 4. 安装、启用并启动 `gost-thread-api.service`；
 5. 检查节点 API `/health`；
-6. 启动 GOST client 和矿工。
+6. 如果提供 `--pool` 或 `--miner`，启动 GOST client 和矿工。
 
-共享引导密钥允许后续 `miners start` 再次刷新节点地址；节点每次仍使用网关
+`miners start` 只启动矿工栈，不再读取 API 角色或执行节点注册。共享引导密钥
+允许后续 `node up` 再次刷新节点地址；节点每次仍使用网关
 派生出的稳定独立签名密钥。
 
 命令会调用：
@@ -420,29 +465,75 @@ node_id = "<网关分配>"
 signing_key = "<网关派生的节点独立签名密钥>"
 ```
 
-文件默认路径由 `PathLayout.node_auth_file` 决定，通常是对应
-`config_dir/node-auth.toml`。重复注册会原子替换该文件，并在
-`PathLayout.backups_dir` 中保留旧凭据备份。`api serve` 在 node 角色下会自动
-加载它，不需要读取环境变量。
+文件默认路径由 `PathLayout.node_auth_file` 决定，通常与显式
+`--config` 文件位于同一目录。重复注册会原子替换该文件，并在
+`PathLayout.backups_dir` 中保留旧凭据备份。`api serve --node` 会自动加载它，
+不需要读取环境变量。
 
 节点密钥不会再次返回，也不会保存在网关数据库中。网关只保存节点 ID、所有者、
 地址和状态，并使用主密钥重新派生同一节点密钥。
 
 `node-auth.toml` 和 `config.toml` 的权限都应保持为 `0600`。
 
-节点 API 的 systemd 服务由 `miners start` 管理。也可以单独启动 FastAPI：
+节点 API 的 systemd 服务由 `node up` 或 `api start node` 管理。也可以单独启动
+FastAPI：
 
 ```bash
-sudo .venv/bin/gost-thread api serve
+sudo .venv/bin/gost-thread api serve --node
 ```
 
 `GOST_THREAD_MINER_DOWNLOAD_SOURCE` 支持 `gateway`、`github` 和 `auto`。
-`node` 角色默认使用 `gateway`，`gateway` 角色默认直接从 GitHub 下载并缓存。
-普通电脑同时配置了 `GOST_THREAD_GATEWAY_URL` 时，`auto` 也会选择
-`gateway`；网关不可用时不会回退直连 GitHub。
+配置网关地址时默认优先使用 `gateway`，否则直接从 GitHub 下载并缓存；网关
+不可用时不会回退直连 GitHub。
 
 节点应从公网撤回，只允许网关或其所在私有网络访问。节点 API 地址默认必须为
 HTTPS。
+
+### 5.1 同机运行 Gateway 和 Node
+
+同一个配置文件可以同时启用两个区块。推荐让 Node 只监听 loopback：
+
+```toml
+[api.enrollment]
+code = "<共享引导密钥>"
+
+[api.node]
+enabled = true
+host = "127.0.0.1"
+port = 8765
+gateway_url = "https://192.168.3.224:8766"
+gateway_ca_bundle = "/etc/gost-thread/tls/gateway.crt"
+advertised_endpoint = ""
+allowed_gateway_sources = ["127.0.0.1"]
+
+[api.gateway]
+enabled = true
+host = "0.0.0.0"
+port = 8766
+ssl_certfile = "/etc/gost-thread/tls/gateway.crt"
+ssl_keyfile = "/etc/gost-thread/tls/gateway.key"
+allowed_node_hosts = ["127.0.0.1"]
+allow_node_http = true
+```
+
+Node endpoint 不需要手工填写，将自动得到
+`http://127.0.0.1:8765`。回环连接不会暴露 Node API；如果使用 HTTPS，则应关闭
+`allow_node_http` 并同时配置 Node 证书及其 SAN。
+
+两个 API 进程独立管理：
+
+```bash
+sudo .venv/bin/gost-thread api start all
+sudo .venv/bin/gost-thread api status
+sudo .venv/bin/gost-thread api stop gateway
+sudo .venv/bin/gost-thread api stop node
+```
+
+矿工仍由独立命令管理：
+
+```bash
+sudo .venv/bin/gost-thread start --pool peryn --miner onezerominer
+```
 
 ## 6. 网关 API
 

@@ -770,6 +770,175 @@ class CliTests(unittest.TestCase):
             access_log=True,
         )
 
+    def test_config_migrate_upgrades_v1_role_sections(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["schema_version"] = 1
+        document["api"].update(
+            {
+                "host": "0.0.0.0",
+                "port": 8766,
+                "role": "gateway",
+                "gateway": {
+                    "url": "https://gateway.example:8766",
+                    "enrollment_code": "shared-" + "x" * 32,
+                    "signing_key": "s" * 32,
+                    "allowed_node_hosts": ["127.0.0.1"],
+                },
+            }
+        )
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        code, stdout, stderr = run_cli(
+            "config",
+            "migrate",
+            "--config",
+            str(config_path),
+            "--json",
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(payload["data"]["previous_version"], 1)
+        self.assertEqual(payload["data"]["current_version"], 2)
+        migrated = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("role", migrated["api"])
+        self.assertTrue(migrated["api"]["gateway"]["enabled"])
+        self.assertEqual(
+            migrated["api"]["enrollment"]["code"],
+            "shared-" + "x" * 32,
+        )
+
+    def test_api_serve_explicit_config_skips_project_copy(self) -> None:
+        project_dir = self.root / "project"
+        project_config = project_dir / "configs/config.toml"
+        project_config.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            project_config,
+        )
+        explicit_dir = self.root / "explicit"
+        explicit_dir.mkdir()
+        explicit_config = explicit_dir / "node.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            explicit_config,
+        )
+        document = tomllib.loads(explicit_config.read_text(encoding="utf-8"))
+        document["api"]["node"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 9876,
+                "gateway_url": "https://gateway.example:8766",
+            }
+        )
+        explicit_config.write_text(
+            tomli_w.dumps(document),
+            encoding="utf-8",
+        )
+        explicit_config.chmod(0o600)
+        (explicit_dir / "node-auth.toml").write_text(
+            tomli_w.dumps(
+                {
+                    "schema_version": 1,
+                    "gateway_url": "https://gateway.example:8766",
+                    "node_id": "node-123",
+                    "signing_key": "node-" + "x" * 32,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch("uvicorn.run"),
+            mock.patch("gost_thread.http_api.create_app") as create_app,
+        ):
+            code, _stdout, stderr = run_cli(
+                "api",
+                "serve",
+                "--node",
+                "--config",
+                str(explicit_config),
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertNotEqual(
+            explicit_config.read_bytes(),
+            project_config.read_bytes(),
+        )
+        create_app.assert_called_once()
+
+    def test_api_start_gateway_updates_only_explicit_config(self) -> None:
+        project_dir = self.root / "project"
+        project_config = project_dir / "configs/config.toml"
+        project_config.parent.mkdir(parents=True)
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            project_config,
+        )
+        explicit_dir = self.root / "gateway"
+        explicit_dir.mkdir()
+        explicit_config = explicit_dir / "gateway.toml"
+        shutil.copyfile(
+            PROJECT_ROOT / "configs/config.example.toml",
+            explicit_config,
+        )
+        document = tomllib.loads(explicit_config.read_text(encoding="utf-8"))
+        document["api"]["gateway"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8766,
+                "ssl_certfile": "",
+                "ssl_keyfile": "",
+            }
+        )
+        document["api"]["enrollment"]["code"] = ""
+        explicit_config.write_text(
+            tomli_w.dumps(document),
+            encoding="utf-8",
+        )
+        runtime = mock.Mock()
+        runtime.start_api.return_value = None
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GOST_THREAD_PROJECT_DIR": str(project_dir)},
+            ),
+            mock.patch(
+                "gost_thread.cli.BaseApiNodeRuntime",
+                return_value=runtime,
+            ),
+        ):
+            code, _stdout, stderr = run_cli(
+                "api",
+                "start",
+                "gateway",
+                "--config",
+                str(explicit_config),
+                "--no-sudo",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        persisted = tomllib.loads(
+            explicit_config.read_text(encoding="utf-8")
+        )
+        self.assertGreaterEqual(
+            len(persisted["api"]["enrollment"]["code"]),
+            32,
+        )
+        project = tomllib.loads(project_config.read_text(encoding="utf-8"))
+        self.assertEqual(project["api"]["enrollment"]["code"], "")
+
     def test_path_options_are_not_public_cli_interface(self) -> None:
         cases = (
             ("status", "--scope", "system"),
@@ -845,14 +1014,17 @@ class CliTests(unittest.TestCase):
                 "api_token": "",
             }
         )
-        document["api"]["oidc"].update(
+        document["api"]["gateway"]["oidc"].update(
             {
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
+                "ca_bundle": "",
             }
         )
         document["api"]["gateway"].update(
             {
+                "ssl_certfile": "",
+                "ssl_keyfile": "",
                 "signing_key": "x" * 32,
                 "allowed_node_hosts": ["10.0.0.21"],
             }
@@ -884,7 +1056,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(settings.gateway_allowed_node_hosts, ("10.0.0.21",))
         self.assertEqual(settings.systemctl_command, "/usr/bin/systemctl")
         persisted = tomllib.loads(config_path.read_text(encoding="utf-8"))
-        enrollment_code = persisted["api"]["gateway"]["enrollment_code"]
+        enrollment_code = persisted["api"]["enrollment"]["code"]
         self.assertGreaterEqual(len(enrollment_code), 32)
         self.assertEqual(
             settings.gateway_enrollment_code,
@@ -903,15 +1075,11 @@ class CliTests(unittest.TestCase):
         document = tomllib.loads(config_path.read_text(encoding="utf-8"))
         document["api"].update(
             {
-                "host": "0.0.0.0",
-                "port": 8766,
                 "role": "gateway",
                 "cors_origins": ["https://app.example"],
-                "ssl_certfile": "tls/server.crt",
-                "ssl_keyfile": "tls/server.key",
             }
         )
-        document["api"]["oidc"].update(
+        document["api"]["gateway"]["oidc"].update(
             {
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
@@ -920,6 +1088,10 @@ class CliTests(unittest.TestCase):
         )
         document["api"]["gateway"].update(
             {
+                "host": "0.0.0.0",
+                "port": 8766,
+                "ssl_certfile": "tls/server.crt",
+                "ssl_keyfile": "tls/server.key",
                 "signing_key": "x" * 32,
                 "allowed_node_hosts": ["10.0.0.21"],
             }
@@ -960,6 +1132,125 @@ class CliTests(unittest.TestCase):
             ssl_keyfile=str((tls_dir / "server.key").resolve()),
         )
 
+    def test_api_start_all_manages_separate_node_and_gateway_services(
+        self,
+    ) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["node"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8765,
+            }
+        )
+        document["api"]["gateway"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8766,
+                "ssl_certfile": "",
+                "ssl_keyfile": "",
+            }
+        )
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+        runtimes = [mock.Mock(), mock.Mock()]
+        for runtime in runtimes:
+            runtime.start_api.return_value = None
+
+        with mock.patch(
+            "gost_thread.cli.BaseApiNodeRuntime",
+            side_effect=runtimes,
+        ) as runtime_class:
+            code, stdout, stderr = run_cli(
+                "api",
+                "start",
+                "all",
+                "--no-sudo",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("node, gateway", stdout)
+        self.assertEqual(runtime_class.call_count, 2)
+        self.assertEqual(
+            runtime_class.call_args_list[0].kwargs["service_name"],
+            "gost-thread-api.service",
+        )
+        self.assertEqual(
+            runtime_class.call_args_list[1].kwargs["service_name"],
+            "gost-thread-gateway-api.service",
+        )
+        self.assertEqual(
+            runtime_class.call_args_list[1].kwargs["service_template"],
+            "gost-thread-gateway-api.service",
+        )
+
+    def test_api_serve_requires_mode_when_both_roles_are_enabled(
+        self,
+    ) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["node"]["enabled"] = True
+        document["api"]["gateway"]["enabled"] = True
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+
+        code, stdout, stderr = run_cli("api", "serve")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("api serve --node", stderr)
+        self.assertIn("api serve --gateway", stderr)
+
+    def test_node_up_enrolls_and_starts_only_node_api(self) -> None:
+        config_path = self.config_dir / "config.toml"
+        document = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        document["api"]["node"].update(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 8765,
+                "gateway_url": "https://gateway.example:8766",
+                "advertised_endpoint": "http://127.0.0.1:8765",
+            }
+        )
+        document["api"]["enrollment"]["code"] = "shared-" + "k" * 32
+        config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+        enrollment = NodeEnrollmentResult(
+            node_id="node-123",
+            gateway_url="https://gateway.example:8766",
+            node_auth_file=self.config_dir / "node-auth.toml",
+            enrolled=True,
+        )
+        runtime = mock.Mock()
+        runtime.start_api.return_value = None
+
+        with (
+            mock.patch(
+                "gost_thread.cli.ensure_node_enrollment",
+                return_value=enrollment,
+            ) as enroll,
+            mock.patch(
+                "gost_thread.cli.BaseApiNodeRuntime",
+                return_value=runtime,
+            ) as runtime_class,
+        ):
+            code, stdout, stderr = run_cli(
+                "node",
+                "up",
+                "--no-sudo",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertIn("Node API started for node-123", stdout)
+        enroll.assert_called_once()
+        runtime.start_api.assert_called_once_with()
+        self.assertEqual(
+            runtime_class.call_args.kwargs["service_name"],
+            "gost-thread-api.service",
+        )
+
     def test_api_serve_persists_generated_enrollment_code_in_project(
         self,
     ) -> None:
@@ -980,14 +1271,17 @@ class CliTests(unittest.TestCase):
                 "api_token": "",
             }
         )
-        document["api"]["oidc"].update(
+        document["api"]["gateway"]["oidc"].update(
             {
                 "issuer": "https://id.example.com/realms/main",
                 "audience": "gost-thread-gateway",
+                "ca_bundle": "",
             }
         )
         document["api"]["gateway"].update(
             {
+                "host": "127.0.0.1",
+                "port": 9876,
                 "enrollment_code": "",
                 "signing_key": "x" * 32,
                 "allowed_node_hosts": ["10.0.0.21"],
@@ -1011,7 +1305,7 @@ class CliTests(unittest.TestCase):
             first_code, _stdout, first_stderr = run_cli("api", "serve")
             generated = tomllib.loads(
                 project_config.read_text(encoding="utf-8")
-            )["api"]["gateway"]["enrollment_code"]
+            )["api"]["enrollment"]["code"]
             second_code, _stdout, second_stderr = run_cli("api", "serve")
 
         persisted = tomllib.loads(destination.read_text(encoding="utf-8"))
@@ -1024,11 +1318,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(second_stderr, "")
         self.assertGreaterEqual(len(generated), 32)
         self.assertEqual(
-            persisted["api"]["gateway"]["enrollment_code"],
+            persisted["api"]["enrollment"]["code"],
             generated,
         )
         self.assertEqual(
-            project_persisted["api"]["gateway"]["enrollment_code"],
+            project_persisted["api"]["enrollment"]["code"],
             generated,
         )
         self.assertEqual(project_config.stat().st_mode & 0o777, 0o640)
@@ -1149,7 +1443,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("node-auth.toml", stderr)
 
-    def test_miners_start_bootstraps_api_from_node_config(self) -> None:
+    def test_miners_start_is_independent_from_node_config(self) -> None:
         config_path = self.config_dir / "config.toml"
         document = tomllib.loads(config_path.read_text(encoding="utf-8"))
         document["api"].update(
@@ -1223,9 +1517,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Started pearl-miner.service", stdout)
         self.assertEqual(stderr, "")
-        enroll.assert_called_once()
-        api_runtime.start_api.assert_called_once_with()
-        self.assertEqual(runtime_class.call_args.kwargs["api_port"], 8765)
+        enroll.assert_not_called()
+        runtime_class.assert_not_called()
 
     def test_miners_start_uses_path_layout_without_config_dir_argument(
         self,
